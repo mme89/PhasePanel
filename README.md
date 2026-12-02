@@ -26,12 +26,12 @@ PhasePanel is a local dashboard for live [Janitza](https://www.janitza.com/) mea
 
 ## Features
 
-- Create dashboards with movable, resizable measurement tiles and groups.
-- Show readings as values, gauges, bars, status indicators, sparklines, and graphs; add text, date and time, consumption, and total tiles.
-- Set value ranges and display alarms, with optional sound and notifications.
-- Collect local value history and view or export reports. Direct Modbus/TCP connections can also show device and event history when supported and configured.
+- Build dashboards with movable, resizable measurement tiles and groups, with Undo/Redo, `Shift+Click` multi-select alignment and grouping, tile duplication, bulk adding (including quick 3-phase `L1–L3` selection), group copying across devices, dashboard-wide display defaults, and live reading previews while editing.
+- Display readings as values, gauges, bars, status indicators, sparklines, and multi-series graphs; add text, date and time, consumption, total, and dashboard log tiles.
+- Configure value ranges and display alarms with selectable alarm sounds and notifications via Email (SMTP), Discord, Telegram, or Pushover.
+- Collect local value history and view or export reports as CSV and PDF. Direct Modbus/TCP connections can also show device and event history when supported and configured, and include built-in connection checks (ping, Modbus/TCP, and FTP).
 - Rotate dashboards for a wall display and use fullscreen mode.
-- Export and import dashboard layouts as JSON files.
+- Export and import dashboard layouts as JSON files, and check for new releases under **Settings → Updates**.
 
 ## Requirements
 
@@ -50,7 +50,7 @@ PhasePanel includes built-in register mappings and documented electrical value c
 - **UMG 96RM-E**
 - **UMG 508**
 
-To use another Modbus/TCP device or customize register mappings, open **Source settings → Manage device models**. Connections through the **GridVis REST API** support any device exposed by your GridVis server.
+To use another Modbus/TCP device or customize register mappings, open **Settings → Source settings → Manage device models**. Connections through the **GridVis REST API** support any device exposed by your GridVis server.
 
 ## Installation
 
@@ -64,11 +64,13 @@ Download the archive for your platform from [GitHub Releases](https://github.com
 | macOS Apple Silicon or Intel | Open `PhasePanel.app`. Use the menu bar icon to reopen or quit it. |
 | Linux x64 | Run `PhasePanel/phasepanel`. Run `PhasePanel/phasepanel --stop` to stop the server. |
 
-The Windows ZIP contains many files because it includes everything needed to run the local server: `PhasePanel.exe` is the launcher and tray app, `node.exe` is the bundled Node.js runtime, and `app/node_modules` contains the server's dependencies. These files let you extract and run PhasePanel without installing Node.js or npm yourself. Keep the entire extracted `PhasePanel` folder together; copying only `PhasePanel.exe` or deleting `node.exe` or `node_modules` will prevent it from working.
+On Windows, keep the entire extracted `PhasePanel` folder together—it bundles `node.exe` and the server's dependencies (`app/node_modules`) so you do not need to install Node.js yourself. Moving only `PhasePanel.exe` or deleting bundled files will prevent it from starting.
 
 On Linux, `PhasePanel/install-desktop.sh` can add an application menu entry. Run it again if you move the extracted directory.
 
 The desktop app starts a local server on `127.0.0.1` using an available port and opens the dashboard in your default browser. Closing the browser does not stop the server.
+
+To update a desktop installation, check **Settings → Updates**, quit PhasePanel, and replace the extracted folder with the new release. Your dashboards, settings, and collected history remain in your data directory.
 
 > [!WARNING]
 > The macOS app is ad hoc signed and not notarized; the Windows app is unsigned, so your operating system may show a warning on first launch.
@@ -83,15 +85,15 @@ cp .env.example .env
 npm run dev
 ```
 
-Open `http://localhost:5173`. The Vite development server forwards API requests to the backend on port 3000. The example `.env` binds the backend to `127.0.0.1` and stores its database at `data/dashboards.db`.
+Open `http://localhost:5173`. The Vite development server forwards API requests to the backend on port 3000. For a production build, run `npm run build && npm start` and open `http://localhost:3000`. The example `.env` binds the backend to `127.0.0.1` and stores its database at `data/dashboards.db`.
 
 ## Getting started
 
-1. Open **Source settings** in the sidebar.
+1. Open **Settings → Source settings** in the sidebar.
 2. Choose **GridVis REST API** and enter the GridVis service root URL, without `/rest/1` or `/rest/doc`. Add credentials if needed. Or choose **Direct Modbus/TCP** and enter each device's address and model.
 3. Save the source settings, then select **New dashboard**.
 4. Choose **Edit dashboard** and **Add tile** to place measurements and other content.
-5. Use **Value history** to inspect collected samples. **Collector settings** controls collection intervals and retention.
+5. Use **Value history** to inspect collected samples. **Settings → Collector settings** controls collection intervals and retention.
 
 The local server connects to GridVis or the devices; source credentials are stored locally and are not sent to the browser. For direct devices, event history also needs FTP access configured in **Source settings**.
 
