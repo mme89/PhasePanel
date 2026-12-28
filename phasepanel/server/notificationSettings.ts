@@ -26,6 +26,38 @@ export function validDiscordWebhookUrl(value: string): boolean {
     return false;
   }
 }
+export function validTeamsWebhookUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    if (
+      url.protocol !== 'https:' ||
+      (url.port && url.port !== '443') ||
+      url.username ||
+      url.password ||
+      url.hash
+    )
+      return false;
+    const host = url.hostname.toLowerCase();
+    const labels = '(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+';
+    if (
+      new RegExp(
+        `^${labels}environment\\.api\\.powerplatform\\.(?:com|microsoft\\.us)$`,
+      ).test(host)
+    )
+      return /^\/powerautomate\/.+/.test(url.pathname);
+    if (new RegExp(`^${labels}logic\\.azure\\.(?:com|us)$`).test(host))
+      return /^\/workflows\/.+/.test(url.pathname);
+    if (
+      new RegExp(`^${labels}webhook\\.(?:office\\.com|office365\\.us)$`).test(
+        host,
+      )
+    )
+      return /^\/webhookb2\/.+/.test(url.pathname);
+    return false;
+  } catch {
+    return false;
+  }
+}
 const emailAddress = z.email().max(254);
 const emailInput = z
   .object({
@@ -90,6 +122,22 @@ export const notificationSettingsInput = z
       })
       .strict()
       .optional(),
+    teams: z
+      .object({
+        enabled: z.boolean(),
+        webhookUrl: z
+          .string()
+          .trim()
+          .max(2000)
+          .refine(
+            (value) => !value || validTeamsWebhookUrl(value),
+            'Enter a Microsoft Teams workflow or incoming webhook URL.',
+          )
+          .nullable()
+          .optional(),
+      })
+      .strict()
+      .optional(),
     eventTypes: z
       .array(eventTypeSchema)
       .max(deviceEventTypes.length)
@@ -115,6 +163,7 @@ export type NotificationSettings = {
     recipients: string[];
   };
   discord: { enabled: boolean; webhookUrl: string };
+  teams: { enabled: boolean; webhookUrl: string };
   eventTypes: DeviceEventType[] | null;
   deviceKeys: string[] | null;
   dashboardAlarms: boolean;
@@ -136,6 +185,7 @@ export const defaultNotificationSettings: NotificationSettings = {
     recipients: [],
   },
   discord: { enabled: false, webhookUrl: '' },
+  teams: { enabled: false, webhookUrl: '' },
   eventTypes: null,
   deviceKeys: null,
   dashboardAlarms: true,
@@ -144,13 +194,14 @@ export const defaultNotificationSettings: NotificationSettings = {
 };
 
 export type NotificationProvider =
-  'telegram' | 'pushover' | 'email' | 'discord';
+  'telegram' | 'pushover' | 'email' | 'discord' | 'teams';
 
 export function isProviderConfigured(
   provider: NotificationProvider,
   settings: NotificationSettings,
 ): boolean {
   if (provider === 'discord') return Boolean(settings.discord.webhookUrl);
+  if (provider === 'teams') return Boolean(settings.teams.webhookUrl);
   if (provider === 'email')
     return Boolean(
       settings.email.host &&
@@ -193,6 +244,10 @@ export function publicNotificationSettings(
     discord: {
       enabled: settings.discord.enabled,
       configured: Boolean(settings.discord.webhookUrl),
+    },
+    teams: {
+      enabled: settings.teams.enabled,
+      configured: Boolean(settings.teams.webhookUrl),
     },
     eventTypes: settings.eventTypes,
     deviceKeys: settings.deviceKeys,

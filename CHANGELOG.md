@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.3.0 - 2026-12-28
+
+- Add **Settings → Data export** to expose live measurements for Grafana without replacing the built-in SQLite database:
+  - Opt-in Prometheus `GET /metrics` endpoint with optional Bearer token authentication, exporting fresh measurement values (`phasepanel_measurement_value`), freshness status (`phasepanel_measurement_status`), confirmed dashboard alarm state (`phasepanel_dashboard_alarm_active`), sample timestamp, and exporter metadata.
+  - Optional asynchronous InfluxDB Line Protocol HTTP export sink (`/api/v2/write`, compatible with InfluxDB v2/v3 and VictoriaMetrics), preserving lossless nanosecond source timestamps, bounded batch queueing, live write status, credential retargeting protection, and a **Test connection** check.
+- Add **Microsoft Teams** webhook notifications under **Settings → Notifications**, sending Adaptive Card v1.5 alerts to Teams Workflows / Power Automate (`*.environment.api.powerplatform.com`, `*.logic.azure.com`) and incoming webhook endpoints with stored URL secrecy and `Retry-After` handling.
+- Rework the dashboard editor layout so the canvas, tools, and tile actions stay on screen together: a slim sticky toolbar with **Add** and **Settings** menus, a sidebar that collapses while editing, and one floating bar for the selected tiles or group whose buttons and handles stay readable however small the group or tile is.
+- Edit existing tiles in a settings panel that floats over the edge of the canvas and previews every change live. The canvas keeps its position and zoom, and the panel opens on the side that covers less of the tile being edited.
+- Add editor tools: alignment guides while dragging, box selection on free canvas, even horizontal and vertical spacing for three or more tiles, and copy and paste of tiles and groups (`Ctrl/Cmd+C`, `Ctrl/Cmd+V`), including between dashboards.
+- Recover unsaved dashboard edits after a closed or reloaded page. Drafts stay in the browser, and a draft based on an older dashboard version can be saved as a copy.
+- Add **Station clock**, **Digital display**, and **Calendar page** designs to the date and time tile, with a selectable accent color.
+- Fix **Collector settings** saving so updated retention limits immediately refresh **Value history** without reloading, prevent superseded initial loads from displaying spurious abort errors, close history views when creating or importing a dashboard so the editor opens cleanly, and preserve the `Host` header in the Vite dev proxy (`changeOrigin: false`).
+- Fix the first arrow key press sometimes not moving a tile that is already on the snap grid.
+- Upgrade runtime and build dependencies (including `@fastify/static` 11, `nodemailer` 11, `react-grid-layout` 3, Vite 8.4, and TypeScript 7.1), resolve `semver` and `minimatch` security advisories, and bump the bundled Node.js runtime to `24.24.0`.
+
 ## 1.2.0 - 2026-11-24
 
 - Add built-in Modbus/TCP register maps and documented electrical value catalogs for seven additional native Ethernet Janitza devices (`UMG 605-PRO`, `UMG 509-PRO`, `UMG 512-PRO`, `UMG 96-PA`, `UMG 96-PQ-L`, `UMG 96RM-E`, and `UMG 508`), with automatic migration for existing databases and updated documentation.

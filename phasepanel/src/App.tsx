@@ -23,7 +23,14 @@ import {
   type TextTile as TextTileModel,
 } from '../shared/model';
 import { TextTileEditor, TextTileView } from './TextTile';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { newId } from '../shared/id.js';
 import {
   exportDashboards,
@@ -41,7 +48,19 @@ import {
   unlinkTiles,
   validTileLinks,
 } from './tileLinks';
-import { alignTiles, type Alignment } from './tilePlacement';
+import { alignTiles, distributeTiles, type Alignment } from './tilePlacement';
+import { TilePanelContext } from './Modal';
+import { AlignIcon } from './AlignIcon';
+import { copyTiles, pasteTiles, readCopiedTiles } from './tileClipboard';
+import {
+  announceEditing,
+  clearDraft,
+  editedElsewhere,
+  readDraft,
+  storeDraft,
+  type StoredDraft,
+} from './draftRecovery';
+import { useMarquee } from './useMarquee';
 import {
   bindingKey,
   dashboardInput,
@@ -54,6 +73,8 @@ import {
 } from '../shared/model';
 import { api, message } from './api';
 import { TileSizeEditor } from './TileSizeEditor';
+import { ToolbarMenu } from './ToolbarMenu';
+import { tileName } from './tileName';
 import { DashboardDefaultsEditor } from './DashboardDefaultsEditor';
 import { BulkWidgetEditor } from './BulkWidgetEditor';
 import { WidgetEditor } from './WidgetEditor';
@@ -68,6 +89,7 @@ import { CollectorSettingsDialog } from './CollectorSettingsDialog';
 import { StorageSettingsDialog } from './StorageSettingsDialog';
 import { ServerSettingsDialog } from './ServerSettingsDialog';
 import { NotificationSettingsDialog } from './NotificationSettingsDialog';
+import { ExportSettingsDialog } from './ExportSettingsDialog';
 import { ExportDashboardsDialog } from './ExportDashboardsDialog';
 import { GroupEditor } from './GroupEditor';
 import { saveGroup, removeGroup, applyTileSize } from '../shared/groups';
@@ -165,10 +187,6 @@ function Tile({
   error,
   staleMs,
   now,
-  onEdit,
-  onDuplicate,
-  canDuplicate = true,
-  onRemove,
 }: {
   widget: Widget | TotalTile;
   defaults?: DisplayDefaults;
@@ -179,10 +197,6 @@ function Tile({
   error: string;
   staleMs: number;
   now: number;
-  onEdit: () => void;
-  onDuplicate?: () => void;
-  canDuplicate?: boolean;
-  onRemove: () => void;
 }) {
   const widget = isMeasurementTile(original)
     ? withDashboardDefaults(original, defaults)
@@ -414,28 +428,12 @@ function Tile({
               : 'No reading yet'}
         </span>
       </div>
-      {editing && (
-        <div className="tile-controls">
-          <button aria-label={`Edit ${widget.label}`} onClick={onEdit}>
-            Configure
-          </button>
-          {onDuplicate && (
-            <button
-              aria-label={`Duplicate ${widget.label}`}
-              disabled={!canDuplicate}
-              onClick={onDuplicate}
-            >
-              Duplicate
-            </button>
-          )}
-          <button aria-label={`Remove ${widget.label}`} onClick={onRemove}>
-            Remove
-          </button>
-        </div>
-      )}
     </article>
   );
 }
+// Below this scale an empty group is too low for a readable button.
+const EMPTY_GROUP_BUTTON_SCALE = 0.34;
+
 export default function App() {
   const importFile = useRef<HTMLInputElement>(null);
   const [dashboards, setDashboards] = useState<Dashboard[]>([]);
@@ -492,6 +490,8 @@ export default function App() {
     past: Dashboard[];
     present?: Dashboard;
     future: Dashboard[];
+    /** The draft as it was opened; anything else is an unsaved change. */
+    base?: Dashboard;
   }>({ past: [], future: [] });
   const draft = draftHistory.present;
   const setDraft = useCallback(
@@ -506,9 +506,10 @@ export default function App() {
           typeof update === 'function' ? update(history.present) : update;
         if (next === history.present) return history;
         if (!history.present || !next || history.present.id !== next.id) {
-          return { past: [], present: next, future: [] };
+          return { past: [], present: next, future: [], base: next };
         }
         return {
+          ...history,
           past: [...history.past.slice(-49), history.present],
           present: next,
           future: [],
@@ -520,11 +521,13 @@ export default function App() {
   const canUndo = draftHistory.past.length > 0;
   const canRedo = draftHistory.future.length > 0;
   const [selectedTileIds, setSelectedTileIds] = useState<string[]>([]);
+  const [selectedGroupId, setSelectedGroupId] = useState<string>();
   function undoDraft() {
     setDraftHistory((history) => {
       if (!history.past.length || !history.present) return history;
       const previous = history.past[history.past.length - 1];
       return {
+        ...history,
         past: history.past.slice(0, -1),
         present: previous,
         future: [history.present, ...history.future].slice(0, 50),
@@ -537,6 +540,7 @@ export default function App() {
       if (!history.future.length || !history.present) return history;
       const [next, ...rest] = history.future;
       return {
+        ...history,
         past: [...history.past.slice(-49), history.present],
         present: next,
         future: rest,
@@ -573,6 +577,17 @@ export default function App() {
     });
     setSelectedTileIds((current) => current.filter((id) => !target.has(id)));
   }
+  /** Tiles and groups share the selection bar, so only one kind is selected. */
+  function selectGroup(id: string | undefined) {
+    setSelectedTileIds([]);
+    setSelectedGroupId(id);
+  }
+  function toggleTileSelection(id: string) {
+    setSelectedGroupId(undefined);
+    setSelectedTileIds((ids) =>
+      ids.includes(id) ? ids.filter((other) => other !== id) : [...ids, id],
+    );
+  }
   function alignSelectedTiles(alignment: Alignment) {
     setDraft((d) => {
       if (!d) return d;
@@ -607,6 +622,67 @@ export default function App() {
         }),
       };
     });
+    setPlacementRevision((n) => n + 1);
+  }
+  function distributeSelected(direction: 'horizontal' | 'vertical') {
+    const tiles = (draft?.widgets ?? []).filter((widget) =>
+      selectedTileIds.includes(widget.id),
+    );
+    const groupId = tiles[0]?.groupId;
+    if (tiles.some((widget) => widget.groupId !== groupId))
+      return {
+        error: 'Select tiles from the same group to space them evenly.',
+      };
+    const links = validTileLinks(draft?.tileLinks, draft?.widgets ?? []);
+    if (links.some((link) => link.some((id) => selectedTileIds.includes(id))))
+      return { error: 'Linked tiles stay together. Unlink them first.' };
+    const section = draft!.widgets.filter((w) => w.groupId === groupId);
+    // Tile sizes include a 20 px gutter, which neighbours may close.
+    const gutter =
+      direction === 'horizontal'
+        ? (20 * 12) /
+          ((groupId ? (draft!.groupLayoutWidth ?? gridWidth) - 40 : gridWidth) +
+            20)
+        : 20 / 92;
+    const spaced = distributeTiles(
+      section.map(({ id, x, y, w, h }) => ({ id, x, y, w, h })),
+      new Set(selectedTileIds),
+      direction,
+      -gutter,
+    );
+    if ('error' in spaced) return spaced;
+    const others = spaced.tiles.filter((t) => !selectedTileIds.includes(t.id));
+    const covers = spaced.tiles.some(
+      (tile) =>
+        selectedTileIds.includes(tile.id) &&
+        others.some(
+          (other) =>
+            tile.x < other.x + other.w - 1e-6 &&
+            tile.x + tile.w > other.x + 1e-6 &&
+            tile.y < other.y + other.h - 1e-6 &&
+            tile.y + tile.h > other.y + 1e-6,
+        ),
+    );
+    return covers
+      ? { error: 'Even spacing would cover a tile that is not selected.' }
+      : spaced;
+  }
+  function distributeSelectedTiles(direction: 'horizontal' | 'vertical') {
+    const spaced = distributeSelected(direction);
+    if ('error' in spaced) return;
+    const byId = new Map(spaced.tiles.map((tile) => [tile.id, tile]));
+    setDraft(
+      (d) =>
+        d && {
+          ...d,
+          widgets: d.widgets.map((widget) => {
+            const moved = byId.get(widget.id);
+            return moved && (moved.x !== widget.x || moved.y !== widget.y)
+              ? { ...widget, x: moved.x, y: moved.y }
+              : widget;
+          }),
+        },
+    );
     setPlacementRevision((n) => n + 1);
   }
   function matchSelectedTileSizes() {
@@ -679,10 +755,93 @@ export default function App() {
   const [tileEditor, setTileEditor] = useState<
     DashboardTile | 'new' | 'bulk'
   >();
+  // Settings of an existing tile open beside the canvas, where their effect
+  // shows while they change. Only new tiles use a dialog.
+  const configuredTile = [
+    tileEditor,
+    graphEditor,
+    totalEditor,
+    consumptionEditor,
+    logEditor,
+    textEditor,
+    dateTimeEditor,
+  ].find((item): item is DashboardTile => typeof item === 'object');
+  const [panelSlot, setPanelSlot] = useState<HTMLElement | null>(null);
+  const [panelSide, setPanelSide] = useState<'left' | 'right'>('right');
+  // The panel covers one edge of the canvas. Change sides only when the other
+  // one shows more of the tile being configured.
+  useLayoutEffect(() => {
+    if (!configuredTile || !panelSlot) return;
+    const tile = containerRef.current
+      ?.querySelector(`[data-testid="tile-${configuredTile.id}"]`)
+      ?.getBoundingClientRect();
+    const area = panelSlot.parentElement!.getBoundingClientRect();
+    if (!tile) return;
+    const covered = {
+      left: Math.max(0, area.left + panelSlot.offsetWidth - tile.left),
+      right: Math.max(0, tile.right - (area.right - panelSlot.offsetWidth)),
+    };
+    setPanelSide((side) => {
+      const other = side === 'left' ? 'right' : 'left';
+      return covered[other] < covered[side] ? other : side;
+    });
+  }, [configuredTile?.id, panelSlot]);
+  const [tilePreview, setTilePreview] = useState<DashboardTile>();
+  const tilePanel = useMemo(
+    () => ({ slot: panelSlot, onPreview: setTilePreview }),
+    [panelSlot],
+  );
+  function closeTileEditors() {
+    setTileEditor(undefined);
+    setGraphEditor(undefined);
+    setTotalEditor(undefined);
+    setConsumptionEditor(undefined);
+    setLogEditor(undefined);
+    setTextEditor(undefined);
+    setDateTimeEditor(undefined);
+    setNewTileGroup(undefined);
+    setTilePreview(undefined);
+  }
+  /** Tiles can move while their settings are open, so keep the current place. */
+  function withTile(dashboard: Dashboard, widget: DashboardTile) {
+    const current = dashboard.widgets.find((item) => item.id === widget.id);
+    return saveCanvasWidget(
+      dashboard,
+      current
+        ? { ...widget, x: current.x, y: current.y, w: current.w, h: current.h }
+        : widget,
+      containerRef.current,
+    );
+  }
+  function applyTile(widget: DashboardTile) {
+    setDraft((d) => d && withTile(d, widget));
+    closeTileEditors();
+  }
+  /** Moving on to something else keeps the edits that are already visible. */
+  function leaveTileSettings() {
+    if (tilePreview) applyTile(tilePreview);
+    else closeTileEditors();
+  }
+  function configureTile(widget: DashboardTile) {
+    if (configuredTile?.id === widget.id) return;
+    leaveTileSettings();
+    if (isTotalTile(widget)) setTotalEditor(widget);
+    else if (isGraphTile(widget)) setGraphEditor(widget);
+    else if (isConsumptionTile(widget)) setConsumptionEditor(widget);
+    else if (isMeasurementTile(widget)) {
+      if (widget.display === 'graph')
+        setGraphEditor(editableGraphFromLegacy(widget));
+      else setTileEditor(widget);
+    } else if (widget.kind === 'log') setLogEditor(widget);
+    else if (widget.kind === 'datetime') setDateTimeEditor(widget);
+    else setTextEditor(widget);
+  }
+  const [zoomSlot, setZoomSlot] = useState<HTMLElement | null>(null);
   const [copyingGroup, setCopyingGroup] = useState<DashboardGroup>();
   const [groupEditor, setGroupEditor] = useState<DashboardGroup | 'new'>();
   const [newTileGroup, setNewTileGroup] = useState<string>();
   function addTile(groupId?: string) {
+    leaveTileSettings();
     setNewTileGroup(groupId);
     setTileEditor('new');
   }
@@ -697,10 +856,12 @@ export default function App() {
   const [serverSettingsOpen, setServerSettingsOpen] = useState(false);
   const [notificationSettingsOpen, setNotificationSettingsOpen] =
     useState(false);
+  const [exportSettingsOpen, setExportSettingsOpen] = useState(false);
   const [soundSettingsOpen, setSoundSettingsOpen] = useState(false);
   const [historyVersion, setHistoryVersion] = useState(0);
   const [exportOpen, setExportOpen] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarPreference, setSidebarPreference] = useState(false);
+  const [editorSidebarExpanded, setEditorSidebarExpanded] = useState(false);
   const [settingsNavigationOpen, setSettingsNavigationOpen] = useState(false);
   const [draggedDashboardId, setDraggedDashboardId] = useState<string>();
   const [dropTarget, setDropTarget] = useState<{
@@ -728,7 +889,30 @@ export default function App() {
     measureWidth,
   ]);
   const active = dashboards.find((d) => d.id === activeId);
-  const rawShown = draft ?? active;
+  // The draft as it looks with the settings being edited. A new group applies
+  // later because it also moves the tile.
+  const visibleDraft = useMemo(
+    () =>
+      draft && tilePreview
+        ? {
+            ...draft,
+            widgets: draft.widgets.map((widget) =>
+              widget.id === tilePreview.id
+                ? {
+                    ...tilePreview,
+                    groupId: widget.groupId,
+                    x: widget.x,
+                    y: widget.y,
+                    w: widget.w,
+                    h: widget.h,
+                  }
+                : widget,
+            ),
+          }
+        : draft,
+    [draft, tilePreview],
+  );
+  const rawShown = visibleDraft ?? active;
   const {
     readings,
     graphHistory,
@@ -741,7 +925,7 @@ export default function App() {
     active,
     config?.sourceRevision,
     historyVersion,
-    draft && !displayMode ? draft : undefined,
+    visibleDraft && !displayMode ? visibleDraft : undefined,
   );
   const resolution = dashboardResolutionSchema.safeParse(rawShown?.resolution)
     .success
@@ -770,6 +954,9 @@ export default function App() {
     [shown],
   );
   const editing = Boolean(draft) && !displayMode;
+  // Navigation is disabled while editing, so its space goes to the canvas. The
+  // choice made outside the editor is kept and applies again afterwards.
+  const sidebarCollapsed = editing ? !editorSidebarExpanded : sidebarPreference;
   useEffect(() => {
     if (!alarmStatuses) return;
     const activeIds = new Set(
@@ -842,25 +1029,26 @@ export default function App() {
   }
   useEffect(() => {
     setArrangingGroups(false);
+    setEditorSidebarExpanded(false);
   }, [editing, activeId]);
   async function load(preferred?: string) {
     loadController.current?.abort();
     const controller = new AbortController();
     loadController.current = controller;
     const sequence = ++loadSequence.current;
-    const [items, settings] = await Promise.all([
-      api<Dashboard[]>('/dashboards', { signal: controller.signal }),
-      api<{
-        mock: boolean;
-        source: 'mock' | 'gridvis' | 'modbus';
-        staleMs: number;
-        sourceRevision: number;
-        hasSavedDeviceHistory?: boolean;
-        version?: string;
-        storageSettingsVisible?: boolean;
-        serverSettingsVisible?: boolean;
-      }>('/config', { signal: controller.signal }),
-    ]);
+    let items: Dashboard[];
+    let settings: NonNullable<typeof config>;
+    try {
+      [items, settings] = await Promise.all([
+        api<Dashboard[]>('/dashboards', { signal: controller.signal }),
+        api<NonNullable<typeof config>>('/config', {
+          signal: controller.signal,
+        }),
+      ]);
+    } catch (e) {
+      if (controller.signal.aborted) return;
+      throw e;
+    }
     if (controller.signal.aborted || sequence !== loadSequence.current) return;
     setDashboards(items);
     setConfig(settings);
@@ -873,12 +1061,16 @@ export default function App() {
     );
   }
   useEffect(() => {
+    let active = true;
     void load()
       .catch((e) => {
-        if (!loadController.current?.signal.aborted) setError(message(e));
+        if (active) setError(message(e));
       })
-      .finally(() => setBooting(false));
+      .finally(() => {
+        if (active) setBooting(false);
+      });
     return () => {
+      active = false;
       loadController.current?.abort();
     };
   }, []);
@@ -946,61 +1138,51 @@ export default function App() {
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [historyOpen, eventHistoryOpen, deviceHistoryOpen]);
-  const draftPayload = draft
-    ? (() => {
-        const prunedLinks = validTileLinks(draft.tileLinks, draft.widgets);
-        return {
-          name: draft.name,
-          refreshSeconds: draft.refreshSeconds,
-          resolution: draft.resolution,
-          groupLayoutWidth: draft.groupLayoutWidth,
-          ungroupedOnCanvas: draft.ungroupedOnCanvas,
-          backgroundColor: draft.backgroundColor,
-          backgroundImage: draft.backgroundImage,
-          snapToGrid: draft.snapToGrid,
-          minimumTileSize: draft.minimumTileSize,
-          widgets: draft.widgets,
-          groups: draft.groups,
-          tileLinks: prunedLinks.length ? prunedLinks : undefined,
-          displayDefaults: draft.displayDefaults,
-          measurementDefaults: draft.measurementDefaults,
-        };
-      })()
-    : undefined;
+  const editedPart = (dashboard: Dashboard) => {
+    const prunedLinks = validTileLinks(dashboard.tileLinks, dashboard.widgets);
+    return {
+      name: dashboard.name,
+      refreshSeconds: dashboard.refreshSeconds,
+      resolution: dashboard.resolution,
+      groupLayoutWidth: dashboard.groupLayoutWidth,
+      ungroupedOnCanvas: dashboard.ungroupedOnCanvas,
+      backgroundColor: dashboard.backgroundColor,
+      backgroundImage: dashboard.backgroundImage,
+      snapToGrid: dashboard.snapToGrid,
+      minimumTileSize: dashboard.minimumTileSize,
+      widgets: dashboard.widgets,
+      groups: dashboard.groups,
+      tileLinks: prunedLinks.length ? prunedLinks : undefined,
+      displayDefaults: dashboard.displayDefaults,
+      measurementDefaults: dashboard.measurementDefaults,
+    };
+  };
+  const draftPayload = visibleDraft && editedPart(visibleDraft);
   const draftValidation = draftPayload
     ? dashboardInput.safeParse(draftPayload)
     : undefined;
   const hasUnsavedChanges = Boolean(
     draftPayload &&
-    active &&
-    JSON.stringify(draftPayload) !==
-      JSON.stringify(
-        (() => {
-          const prunedLinks = validTileLinks(active.tileLinks, active.widgets);
-          return {
-            name: active.name,
-            refreshSeconds: active.refreshSeconds,
-            resolution: active.resolution,
-            groupLayoutWidth: active.groupLayoutWidth,
-            ungroupedOnCanvas: active.ungroupedOnCanvas,
-            backgroundColor: active.backgroundColor,
-            backgroundImage: active.backgroundImage,
-            snapToGrid: active.snapToGrid,
-            minimumTileSize: active.minimumTileSize,
-            widgets: active.widgets,
-            groups: active.groups,
-            tileLinks: prunedLinks.length ? prunedLinks : undefined,
-            displayDefaults: active.displayDefaults,
-            measurementDefaults: active.measurementDefaults,
-          };
-        })(),
-      ),
+    draftHistory.base &&
+    ((tilePreview && tilePreview.groupId !== configuredTile?.groupId) ||
+      JSON.stringify(draftPayload) !==
+        JSON.stringify(editedPart(draftHistory.base))),
+  );
+  // A restored draft can be older than the saved dashboard.
+  const outdated = Boolean(
+    changed || (draft && active && draft.revision !== active.revision),
   );
   useEffect(() => {
     if (!editing) {
-      setSelectedTileIds([]);
+      selectGroup(undefined);
+      closeTileEditors();
       return;
     }
+    if (
+      configuredTile &&
+      !draft?.widgets.some((widget) => widget.id === configuredTile.id)
+    )
+      closeTileEditors();
     setSelectedTileIds((current) =>
       current.filter((id) => draft?.widgets.some((w) => w.id === id)),
     );
@@ -1010,12 +1192,21 @@ export default function App() {
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       if (
+        (event.ctrlKey || event.metaKey) &&
+        event.key.toLowerCase() === 's' &&
+        target?.closest('.tile-panel')
+      ) {
+        event.preventDefault();
+        if (!busy && draftValidation?.success) void save();
+        return;
+      }
+      if (
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
           target.isContentEditable ||
-          target.closest('dialog'))
+          target.closest('dialog, [role="dialog"]'))
       )
         return;
       const mod = event.ctrlKey || event.metaKey;
@@ -1039,13 +1230,169 @@ export default function App() {
       ) {
         event.preventDefault();
         removeTiles(selectedTileIds);
-      } else if (event.key === 'Escape' && selectedTileIds.length > 0) {
-        setSelectedTileIds([]);
+      } else if (
+        event.key === 'Escape' &&
+        (selectedTileIds.length > 0 || selectedGroupId)
+      ) {
+        selectGroup(undefined);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [editing, busy, draftValidation?.success, selectedTileIds, draft]);
+  }, [
+    editing,
+    busy,
+    draftValidation?.success,
+    selectedTileIds,
+    selectedGroupId,
+    draft,
+    tilePreview,
+  ]);
+  const marquee = useMarquee(editing && !busy, (ids, add) => {
+    setSelectedGroupId(undefined);
+    setSelectedTileIds((current) =>
+      add ? [...new Set([...current, ...ids])] : ids,
+    );
+  });
+  const [clipboardNotice, setClipboardNotice] = useState('');
+  useEffect(() => {
+    if (!clipboardNotice) return;
+    const timer = setTimeout(() => setClipboardNotice(''), 6000);
+    return () => clearTimeout(timer);
+  }, [clipboardNotice]);
+  useEffect(() => {
+    if (!editing || busy) return;
+    // Text fields, dialogs and selected text keep their normal clipboard.
+    const isText = (event: Event) =>
+      Boolean(
+        (event.target as Element | null)?.closest?.(
+          'input, textarea, select, dialog, [role="dialog"], [contenteditable]',
+        ),
+      );
+    const selection = selectedTileIds.length
+      ? { tileIds: selectedTileIds }
+      : selectedGroup && { groupId: selectedGroup.id };
+    const canCopy = (event: Event) =>
+      Boolean(selection) &&
+      !isText(event) &&
+      !window.getSelection()?.toString();
+    const onCopy = (event: ClipboardEvent) => {
+      if (!canCopy(event) || !event.clipboardData || !visibleDraft) return;
+      event.preventDefault();
+      event.clipboardData.setData(
+        'text/plain',
+        copyTiles(visibleDraft, selection!),
+      );
+      setClipboardNotice(
+        selectedTileIds.length
+          ? `${selectedTileIds.length === 1 ? 'Tile' : `${selectedTileIds.length} tiles`} copied`
+          : 'Group copied',
+      );
+    };
+    // Safari only sends copy without selected text when this is prevented.
+    const onBeforeCopy = (event: Event) => {
+      if (canCopy(event)) event.preventDefault();
+    };
+    const onPaste = (event: ClipboardEvent) => {
+      if (isText(event) || !draft) return;
+      const copied = readCopiedTiles(
+        event.clipboardData?.getData('text/plain') ?? '',
+      );
+      if (!copied) return;
+      event.preventDefault();
+      const root = containerRef.current;
+      const canvas = root?.querySelector<HTMLElement>('.fixed-canvas');
+      const origin = canvas?.getBoundingClientRect();
+      const scale = Number(canvas?.dataset.scale) || 1;
+      const pitch = (gridWidth + 20) / 12;
+      const result = pasteTiles(
+        tilePreview ? withTile(draft, tilePreview) : draft,
+        copied,
+        {
+          targetGroupId: selectedGroup?.id,
+          root,
+          blocked: origin
+            ? [...canvas!.querySelectorAll('.group-viewport')].map((node) => {
+                const box = node.getBoundingClientRect();
+                return {
+                  x: (box.left - origin.left) / scale / pitch,
+                  y: (box.top - origin.top) / scale / 92,
+                  w: (box.width / scale + 20) / pitch,
+                  h: (box.height / scale + 20) / 92,
+                };
+              })
+            : [],
+        },
+      );
+      if ('error' in result) {
+        setClipboardNotice(result.error);
+        return;
+      }
+      closeTileEditors();
+      setDraft(result.dashboard);
+      setPlacementRevision((revision) => revision + 1);
+      if (result.groupId) selectGroup(result.groupId);
+      else {
+        setSelectedGroupId(undefined);
+        setSelectedTileIds(result.tileIds);
+      }
+      setClipboardNotice(
+        result.groupId
+          ? 'Group pasted'
+          : `${result.tileIds.length === 1 ? 'Tile' : `${result.tileIds.length} tiles`} pasted`,
+      );
+    };
+    document.addEventListener('copy', onCopy);
+    document.addEventListener('beforecopy', onBeforeCopy);
+    document.addEventListener('paste', onPaste);
+    return () => {
+      document.removeEventListener('copy', onCopy);
+      document.removeEventListener('beforecopy', onBeforeCopy);
+      document.removeEventListener('paste', onPaste);
+    };
+  });
+  const storedDraft = useRef<string>(undefined);
+  // Keep unsaved edits in this browser in case the page closes unexpectedly.
+  useEffect(() => {
+    if (!draft || !visibleDraft) return;
+    if (!hasUnsavedChanges) {
+      // Leave a draft from an earlier session alone until something changes.
+      if (storedDraft.current === draft.id) clearDraft(draft.id);
+      return;
+    }
+    const store = () => {
+      storedDraft.current = draft.id;
+      storeDraft(visibleDraft);
+    };
+    const timer = setTimeout(store, 600);
+    window.addEventListener('pagehide', store);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('pagehide', store);
+    };
+  }, [visibleDraft, hasUnsavedChanges]);
+  useEffect(() => (draft ? announceEditing(draft.id) : undefined), [draft?.id]);
+  const [recovery, setRecovery] = useState<StoredDraft>();
+  useEffect(() => {
+    setRecovery(undefined);
+    if (!active || draft || displayMode) return;
+    const stored = readDraft(active.id);
+    if (!stored) return;
+    if (
+      JSON.stringify(editedPart(stored.dashboard)) ===
+      JSON.stringify(editedPart(active))
+    ) {
+      clearDraft(active.id);
+      return;
+    }
+    let current = true;
+    void editedElsewhere(active.id).then((elsewhere) => {
+      if (current && !elsewhere) setRecovery(stored);
+    });
+    return () => {
+      current = false;
+    };
+  }, [active?.id, active?.revision, Boolean(draft), displayMode]);
   useEffect(() => {
     if (!hasUnsavedChanges) return;
     const warn = (e: BeforeUnloadEvent) => {
@@ -1084,6 +1431,10 @@ export default function App() {
             });
       setDashboards((items) => [...created].reverse().concat(items));
       setActiveId(created[0].id);
+      setHistoryOpen(false);
+      setEventHistoryOpen(false);
+      setDeviceHistoryOpen(false);
+      setSettingsNavigationOpen(false);
     });
   }
   function downloadDashboards(selected: Dashboard[]) {
@@ -1106,8 +1457,10 @@ export default function App() {
   }
   async function save() {
     if (!draft) return;
+    // What is visible is saved, including settings that are still open.
+    const current = tilePreview ? withTile(draft, tilePreview) : draft;
     await action(async () => {
-      const { id, updatedAt: _, ...body } = draft;
+      const { id, updatedAt: _, ...body } = current;
       const tileLinks = validTileLinks(body.tileLinks, body.widgets);
       body.tileLinks = tileLinks.length ? tileLinks : undefined;
       body.widgets = snapLinkedWidgets(
@@ -1121,14 +1474,16 @@ export default function App() {
         body: JSON.stringify(body),
       });
       setDashboards((list) => list.map((d) => (d.id === saved.id ? saved : d)));
+      clearDraft(id);
       setDraft(undefined);
       setDashboardSettingsDialog(undefined);
     });
   }
   async function saveAsCopy() {
     if (!draft) return;
+    const current = tilePreview ? withTile(draft, tilePreview) : draft;
     await action(async () => {
-      const { id: _id, revision: _rev, updatedAt: _u, ...body } = draft;
+      const { id: _id, revision: _rev, updatedAt: _u, ...body } = current;
       const tileLinks = validTileLinks(body.tileLinks, body.widgets);
       body.tileLinks = tileLinks.length ? tileLinks : undefined;
       body.name = `${body.name.trim().slice(0, 93) || 'Dashboard'} (copy)`;
@@ -1143,6 +1498,7 @@ export default function App() {
         body: JSON.stringify(body),
       });
       setDashboards((list) => [created, ...list]);
+      clearDraft(draft.id);
       setActiveId(created.id);
       setDraft(undefined);
       setDashboardSettingsDialog(undefined);
@@ -1182,6 +1538,9 @@ export default function App() {
     });
   }
   const groups = shown?.groups ?? [];
+  const selectedGroup = editing
+    ? groups.find((group) => group.id === selectedGroupId)
+    : undefined;
   const ungrouped = shown?.widgets.filter((w) => !w.groupId) ?? [];
   const sections = [
     ...groups.map((group) => ({
@@ -1337,7 +1696,7 @@ export default function App() {
             : undefined,
         } as CSSProperties
       }
-      className={`app-shell ${displayMode ? 'display-mode' : ''} ${displayMode && fullscreen.fullscreen ? 'fullscreen-mode' : ''} ${sidebarCollapsed && !displayMode ? 'sidebar-collapsed' : ''} ${(historyOpen || eventHistoryOpen || deviceHistoryOpen) && !displayMode ? 'history-mode' : ''}`}
+      className={`app-shell ${displayMode ? 'display-mode' : ''} ${displayMode && fullscreen.fullscreen ? 'fullscreen-mode' : ''} ${sidebarCollapsed && !displayMode ? 'sidebar-collapsed' : ''} ${editing ? 'editing-mode' : ''} ${(historyOpen || eventHistoryOpen || deviceHistoryOpen) && !displayMode ? 'history-mode' : ''}`}
     >
       {displayMode && fullscreen.fullscreen && (
         <div className="fullscreen-controls">
@@ -1374,7 +1733,11 @@ export default function App() {
               }
               aria-expanded={!sidebarCollapsed}
               title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-              onClick={() => setSidebarCollapsed((collapsed) => !collapsed)}
+              onClick={() =>
+                editing
+                  ? setEditorSidebarExpanded((expanded) => !expanded)
+                  : setSidebarPreference((collapsed) => !collapsed)
+              }
             >
               <svg
                 aria-hidden="true"
@@ -1852,6 +2215,26 @@ export default function App() {
                 </button>
                 <button
                   className="sidebar-utility-button"
+                  aria-label="Data export"
+                  title={sidebarCollapsed ? 'Data export' : undefined}
+                  disabled={editing || busy || booting}
+                  onClick={() => setExportSettingsOpen(true)}
+                >
+                  <svg
+                    aria-hidden="true"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2M7 9l5-5 5 5M12 4v12" />
+                  </svg>
+                  <span className="sidebar-utility-label">Data export</span>
+                </button>
+                <button
+                  className="sidebar-utility-button"
                   aria-label="Updates"
                   title={sidebarCollapsed ? 'Updates' : undefined}
                   disabled={editing || busy || booting}
@@ -1910,13 +2293,13 @@ export default function App() {
       )}
       <div className="main-shell">
         <main>
-          {historyOpen && !displayMode ? (
+          {historyOpen && !displayMode && !editing ? (
             <HistoryView
               dashboards={dashboards}
               version={historyVersion}
               jump={historyJump}
             />
-          ) : eventHistoryOpen && !displayMode ? (
+          ) : eventHistoryOpen && !displayMode && !editing ? (
             <EventHistoryView
               source={config?.source}
               onViewValues={(jump) => {
@@ -1927,7 +2310,7 @@ export default function App() {
                 setRotationSeconds(0);
               }}
             />
-          ) : deviceHistoryOpen && !displayMode ? (
+          ) : deviceHistoryOpen && !displayMode && !editing ? (
             <DeviceHistoryView
               source={config?.source}
               onSavedHistoryChange={(hasSavedDeviceHistory) =>
@@ -1985,6 +2368,11 @@ export default function App() {
                       {editing && hasUnsavedChanges && (
                         <span className="unsaved-badge">Unsaved changes</span>
                       )}
+                      {editing && clipboardNotice && (
+                        <span className="clipboard-notice" role="status">
+                          {clipboardNotice}
+                        </span>
+                      )}
                     </div>
                     {!shown && (
                       <p className="page-description">
@@ -2016,6 +2404,7 @@ export default function App() {
                             disabled={busy}
                             onClick={() =>
                               void action(async () => {
+                                if (hasUnsavedChanges) clearDraft(draft!.id);
                                 setDraft(undefined);
                                 setDashboardSettingsDialog(undefined);
                                 await load(activeId);
@@ -2090,6 +2479,180 @@ export default function App() {
                       )}
                     </div>
                   )}
+                  {editing && (
+                    <div
+                      className="edit-toolbar"
+                      role="group"
+                      aria-label="Dashboard editor tools"
+                    >
+                      <ToolbarMenu
+                        label="＋ Add"
+                        panelLabel="Add dashboard content"
+                        primary
+                        disabled={busy}
+                      >
+                        <span className="editor-action-label">
+                          Measurements
+                        </span>
+                        <button
+                          disabled={busy || draft!.widgets.length >= 100}
+                          onClick={() => addTile()}
+                        >
+                          ＋ Add tile
+                        </button>
+                        <button
+                          disabled={busy || draft!.widgets.length >= 100}
+                          onClick={() => {
+                            leaveTileSettings();
+                            setTotalEditor('new');
+                          }}
+                        >
+                          ＋ Add total tile
+                        </button>
+                        <button
+                          disabled={busy || draft!.widgets.length >= 100}
+                          onClick={() => {
+                            leaveTileSettings();
+                            setNewTileGroup(undefined);
+                            setGraphEditor('new');
+                          }}
+                        >
+                          ＋ Add graph tile
+                        </button>
+                        <button
+                          disabled={busy || draft!.widgets.length >= 100}
+                          onClick={() => {
+                            leaveTileSettings();
+                            setConsumptionEditor('new');
+                          }}
+                        >
+                          ＋ Add consumption tile
+                        </button>
+                        <button
+                          disabled={busy || draft!.widgets.length >= 100}
+                          onClick={() => {
+                            leaveTileSettings();
+                            setLogEditor('new');
+                          }}
+                        >
+                          ＋ Add log window
+                        </button>
+                        <button
+                          disabled={busy || draft!.widgets.length >= 100}
+                          onClick={() => {
+                            leaveTileSettings();
+                            setNewTileGroup(undefined);
+                            setTileEditor('bulk');
+                          }}
+                        >
+                          ＋ Add multiple values
+                        </button>
+                        <span className="editor-action-label">Other</span>
+                        <button
+                          disabled={busy || draft!.widgets.length >= 100}
+                          onClick={() => {
+                            leaveTileSettings();
+                            setTextEditor('new');
+                          }}
+                        >
+                          ＋ Add text tile
+                        </button>
+                        <button
+                          disabled={busy || draft!.widgets.length >= 100}
+                          onClick={() => {
+                            leaveTileSettings();
+                            setDateTimeEditor('new');
+                          }}
+                        >
+                          ＋ Add date/time tile
+                        </button>
+                        <button
+                          disabled={busy || groups.length >= 50}
+                          onClick={() => setGroupEditor('new')}
+                        >
+                          ＋ Add group
+                        </button>
+                        <p className="toolbar-menu-hint">
+                          Ctrl/Cmd+C and Ctrl/Cmd+V copy the selected tiles or
+                          group, also to another dashboard.
+                        </p>
+                      </ToolbarMenu>
+                      <span className="toolbar-divider" />
+                      <label
+                        className="checkbox-label"
+                        title="Align tiles to the 20 px canvas grid"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={draft!.snapToGrid ?? false}
+                          disabled={busy}
+                          onChange={(e) => {
+                            const snapToGrid = e.target.checked;
+                            setDraft((d) => d && { ...d, snapToGrid });
+                          }}
+                        />
+                        Snap to grid
+                      </label>
+                      <button
+                        disabled={busy || !draft!.widgets.length}
+                        onClick={() => setPositioningTiles(true)}
+                      >
+                        Position tiles
+                      </button>
+                      {(draft!.groupLayoutWidth || groups.length > 0) && (
+                        <button
+                          aria-pressed={arrangingGroups}
+                          disabled={busy || !resolution}
+                          onClick={() => {
+                            if (!draft!.groupLayoutWidth) {
+                              setDraft(
+                                (d) =>
+                                  d &&
+                                  fixedCanvasDashboard(
+                                    {
+                                      ...d,
+                                      groupLayoutWidth: resolution!.width,
+                                    },
+                                    containerRef.current,
+                                  ),
+                              );
+                            }
+                            setArrangingGroups((v) => !v);
+                          }}
+                        >
+                          {arrangingGroups
+                            ? 'Hide group handles'
+                            : 'Show group handles'}
+                        </button>
+                      )}
+                      <span className="toolbar-divider" />
+                      <div ref={setZoomSlot} className="toolbar-zoom" />
+                      <div className="toolbar-end">
+                        <ToolbarMenu
+                          label="Settings"
+                          panelLabel="Dashboard settings"
+                          disabled={busy}
+                        >
+                          <button
+                            type="button"
+                            title="Name, refresh, background and canvas"
+                            onClick={() =>
+                              setDashboardSettingsDialog('general')
+                            }
+                          >
+                            General settings
+                          </button>
+                          <button
+                            type="button"
+                            title="Scale, alarms, decimals and color by measurement"
+                            onClick={() => setDashboardSettingsDialog('shared')}
+                          >
+                            Shared value settings
+                          </button>
+                        </ToolbarMenu>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
               {fullscreen.error && (
@@ -2125,7 +2688,7 @@ export default function App() {
                   )}
                 </div>
               )}
-              {config?.mock && !displayMode && (
+              {config?.mock && !displayMode && !editing && (
                 <div className="demo-notice">
                   <span className="demo-symbol">◈</span>
                   <span>
@@ -2134,7 +2697,47 @@ export default function App() {
                   </span>
                 </div>
               )}
-              {changed && (
+              {!editing && !displayMode && !busy && recovery && active && (
+                <div className="notice" role="status">
+                  <span>
+                    Unsaved changes to this dashboard from{' '}
+                    {new Date(recovery.savedAt).toLocaleString('en-GB', {
+                      dateStyle: 'medium',
+                      timeStyle: 'short',
+                    })}{' '}
+                    were kept in this browser.
+                    {recovery.dashboard.revision !== active.revision &&
+                      ' The dashboard has been saved since then, so you can only save them as a copy.'}
+                  </span>
+                  <div className="notice-actions">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRotationSeconds(0);
+                        setDraftHistory({
+                          past: [],
+                          present: recovery.dashboard,
+                          future: [],
+                          base: active,
+                        });
+                        setError('');
+                      }}
+                    >
+                      Restore changes
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearDraft(active.id);
+                        setRecovery(undefined);
+                      }}
+                    >
+                      Discard
+                    </button>
+                  </div>
+                </div>
+              )}
+              {outdated && (
                 <div className="notice">
                   <span>
                     This dashboard has changed in another session.{' '}
@@ -2153,7 +2756,9 @@ export default function App() {
                       <button
                         type="button"
                         disabled={busy || !draft}
-                        onClick={() => draft && downloadDashboards([draft])}
+                        onClick={() =>
+                          draft && downloadDashboards([visibleDraft!])
+                        }
                       >
                         Download draft JSON
                       </button>
@@ -2177,395 +2782,205 @@ export default function App() {
                     'Check dashboard settings.'}
                 </div>
               )}
-              {editing && (
-                <section
-                  className="edit-toolbar"
-                  aria-label="Dashboard settings"
+              {editing && dashboardSettingsDialog === 'general' && (
+                <Modal
+                  labelledBy="dashboard-general-settings-title"
+                  className="dashboard-settings-shell"
+                  onClose={() => setDashboardSettingsDialog(undefined)}
                 >
-                  <div className="editor-intro">
-                    <div>
-                      <h2>Dashboard editor</h2>
-                    </div>
-                    <span className="editor-draft-note">
-                      Changes are saved with Save dashboard
-                    </span>
-                  </div>
-                  <div className="editor-settings-list">
-                    <button
-                      type="button"
-                      className="editor-settings-trigger"
-                      onClick={() => setDashboardSettingsDialog('general')}
-                    >
-                      <span className="editor-settings-icon" aria-hidden="true">
-                        ⚙
-                      </span>
-                      <span>
-                        <span>General settings</span>
-                        <small>Name, refresh, background and canvas</small>
-                      </span>
-                      <span
-                        className="editor-settings-arrow"
-                        aria-hidden="true"
-                      >
-                        ↗
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="editor-settings-trigger"
-                      onClick={() => setDashboardSettingsDialog('shared')}
-                    >
-                      <span className="editor-settings-icon" aria-hidden="true">
-                        ◫
-                      </span>
-                      <span>
-                        <span>Shared value settings</span>
-                        <small>
-                          Scale, alarms, decimals and color by measurement
-                        </small>
-                      </span>
-                      <span
-                        className="editor-settings-arrow"
-                        aria-hidden="true"
-                      >
-                        ↗
-                      </span>
-                    </button>
-                  </div>
-                  {dashboardSettingsDialog === 'general' && (
-                    <Modal
-                      labelledBy="dashboard-general-settings-title"
-                      className="dashboard-settings-shell"
-                      onClose={() => setDashboardSettingsDialog(undefined)}
-                    >
-                      <section className="modal dashboard-settings-modal">
-                        <h2 id="dashboard-general-settings-title">
-                          General settings
-                        </h2>
-                        <p className="muted">
-                          These changes stay in the dashboard draft until you
-                          save it.
-                        </p>
-                        <div className="editor-settings-content dashboard-settings-modal-body">
-                          <div className="edit-fields">
-                            <label>
-                              Dashboard name
-                              <input
-                                value={draft!.name}
-                                maxLength={100}
-                                onChange={(e) =>
-                                  setDraft(
-                                    (d) => d && { ...d, name: e.target.value },
-                                  )
-                                }
-                              />
-                            </label>
-                            <label>
-                              Refresh (seconds)
-                              <input
-                                type="number"
-                                min={1}
-                                max={3600}
-                                value={draft!.refreshSeconds}
-                                onChange={(e) =>
-                                  setDraft(
-                                    (d) =>
-                                      d && {
-                                        ...d,
-                                        refreshSeconds: Number(e.target.value),
-                                      },
-                                  )
-                                }
-                              />
-                            </label>
-                          </div>
-                          <DashboardBackgroundEditor
-                            key={draft!.id}
-                            dashboard={draft!}
-                            disabled={busy}
-                            onChange={(background) =>
-                              setDraft((d) => d && { ...d, ...background })
+                  <section className="modal dashboard-settings-modal">
+                    <h2 id="dashboard-general-settings-title">
+                      General settings
+                    </h2>
+                    <p className="muted">
+                      These changes stay in the dashboard draft until you save
+                      it.
+                    </p>
+                    <div className="editor-settings-content dashboard-settings-modal-body">
+                      <div className="edit-fields">
+                        <label>
+                          Dashboard name
+                          <input
+                            value={draft!.name}
+                            maxLength={100}
+                            onChange={(e) =>
+                              setDraft(
+                                (d) => d && { ...d, name: e.target.value },
+                              )
                             }
                           />
-                          <fieldset className="display-settings">
-                            <legend>Canvas resolution</legend>
-                            {draft!.resolution && (
-                              <>
-                                <div className="form-row">
-                                  <label>
-                                    Canvas width (px)
-                                    <input
-                                      type="number"
-                                      min={640}
-                                      max={7680}
-                                      step={1}
-                                      value={
-                                        Number.isFinite(draft!.resolution.width)
-                                          ? draft!.resolution.width
-                                          : ''
-                                      }
-                                      onChange={(e) =>
-                                        setDraft((d) =>
-                                          d?.resolution
-                                            ? {
-                                                ...d,
-                                                resolution: {
-                                                  ...d.resolution,
-                                                  width:
-                                                    e.target.value === ''
-                                                      ? NaN
-                                                      : Number(e.target.value),
-                                                },
-                                              }
-                                            : d,
-                                        )
-                                      }
-                                    />
-                                  </label>
-                                  <label>
-                                    Canvas height (px)
-                                    <input
-                                      type="number"
-                                      min={360}
-                                      max={4320}
-                                      step={1}
-                                      value={
-                                        Number.isFinite(
-                                          draft!.resolution.height,
-                                        )
-                                          ? draft!.resolution.height
-                                          : ''
-                                      }
-                                      onChange={(e) =>
-                                        setDraft((d) =>
-                                          d?.resolution
-                                            ? {
-                                                ...d,
-                                                resolution: {
-                                                  ...d.resolution,
-                                                  height:
-                                                    e.target.value === ''
-                                                      ? NaN
-                                                      : Number(e.target.value),
-                                                },
-                                              }
-                                            : d,
-                                        )
-                                      }
-                                    />
-                                  </label>
-                                </div>
-                                {!resolution && (
-                                  <p className="field-error" role="alert">
-                                    Use whole pixels: width 640–7680 and height
-                                    360–4320.
-                                  </p>
-                                )}
-                                <p className="muted">
-                                  Set the intended display resolution, for
-                                  example 1920 × 1080. Tiles keep this
-                                  arrangement on every screen. The preview
-                                  scales down; dashboard-only and fullscreen
-                                  views fit the canvas into the available space.
-                                  Oversized content scrolls inside the canvas.
-                                </p>
-                              </>
-                            )}
-                          </fieldset>
-                          <TileSizeEditor
-                            dashboard={draft!}
-                            disabled={busy}
-                            onApply={(size) =>
-                              setDraft((d) => d && applyTileSize(d, size))
-                            }
-                          />
-                        </div>
-                        <footer className="modal-actions">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setDashboardSettingsDialog(undefined)
-                            }
-                          >
-                            Done
-                          </button>
-                        </footer>
-                      </section>
-                    </Modal>
-                  )}
-                  {dashboardSettingsDialog === 'shared' && (
-                    <Modal
-                      labelledBy="dashboard-shared-settings-title"
-                      className="dashboard-settings-shell"
-                      onClose={() => setDashboardSettingsDialog(undefined)}
-                    >
-                      <section className="modal dashboard-settings-modal">
-                        <h2 id="dashboard-shared-settings-title">
-                          Shared value settings
-                        </h2>
-                        <p className="muted">
-                          Set defaults for measurements used across this
-                          dashboard. Save the dashboard to keep them.
-                        </p>
-                        <div className="dashboard-settings-modal-body">
-                          <DashboardDefaultsEditor
-                            value={dashboardMeasurementDefaults(draft!)}
-                            widgets={draft!.widgets.filter(isMeasurementTile)}
-                            onChange={(measurementDefaults) =>
+                        </label>
+                        <label>
+                          Refresh (seconds)
+                          <input
+                            type="number"
+                            min={1}
+                            max={3600}
+                            value={draft!.refreshSeconds}
+                            onChange={(e) =>
                               setDraft(
                                 (d) =>
                                   d && {
                                     ...d,
-                                    displayDefaults: undefined,
-                                    measurementDefaults,
+                                    refreshSeconds: Number(e.target.value),
                                   },
                               )
                             }
                           />
-                        </div>
-                        <footer className="modal-actions">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setDashboardSettingsDialog(undefined)
-                            }
-                          >
-                            Done
-                          </button>
-                        </footer>
-                      </section>
-                    </Modal>
-                  )}
-                  <div className="editor-layout">
-                    <div className="editor-section-heading">
-                      <h3>Arrange content</h3>
-                      <p>Move and size tiles on the canvas below.</p>
+                        </label>
+                      </div>
+                      <DashboardBackgroundEditor
+                        key={draft!.id}
+                        dashboard={draft!}
+                        disabled={busy}
+                        onChange={(background) =>
+                          setDraft((d) => d && { ...d, ...background })
+                        }
+                      />
+                      <fieldset className="display-settings">
+                        <legend>Canvas resolution</legend>
+                        {draft!.resolution && (
+                          <>
+                            <div className="form-row">
+                              <label>
+                                Canvas width (px)
+                                <input
+                                  type="number"
+                                  min={640}
+                                  max={7680}
+                                  step={1}
+                                  value={
+                                    Number.isFinite(draft!.resolution.width)
+                                      ? draft!.resolution.width
+                                      : ''
+                                  }
+                                  onChange={(e) =>
+                                    setDraft((d) =>
+                                      d?.resolution
+                                        ? {
+                                            ...d,
+                                            resolution: {
+                                              ...d.resolution,
+                                              width:
+                                                e.target.value === ''
+                                                  ? NaN
+                                                  : Number(e.target.value),
+                                            },
+                                          }
+                                        : d,
+                                    )
+                                  }
+                                />
+                              </label>
+                              <label>
+                                Canvas height (px)
+                                <input
+                                  type="number"
+                                  min={360}
+                                  max={4320}
+                                  step={1}
+                                  value={
+                                    Number.isFinite(draft!.resolution.height)
+                                      ? draft!.resolution.height
+                                      : ''
+                                  }
+                                  onChange={(e) =>
+                                    setDraft((d) =>
+                                      d?.resolution
+                                        ? {
+                                            ...d,
+                                            resolution: {
+                                              ...d.resolution,
+                                              height:
+                                                e.target.value === ''
+                                                  ? NaN
+                                                  : Number(e.target.value),
+                                            },
+                                          }
+                                        : d,
+                                    )
+                                  }
+                                />
+                              </label>
+                            </div>
+                            {!resolution && (
+                              <p className="field-error" role="alert">
+                                Use whole pixels: width 640–7680 and height
+                                360–4320.
+                              </p>
+                            )}
+                            <p className="muted">
+                              Set the intended display resolution, for example
+                              1920 × 1080. Tiles keep this arrangement on every
+                              screen. The preview scales down; dashboard-only
+                              and fullscreen views fit the canvas into the
+                              available space. Oversized content scrolls inside
+                              the canvas.
+                            </p>
+                          </>
+                        )}
+                      </fieldset>
+                      <TileSizeEditor
+                        dashboard={draft!}
+                        disabled={busy}
+                        onApply={(size) =>
+                          setDraft((d) => d && applyTileSize(d, size))
+                        }
+                      />
                     </div>
-                    <div className="editor-layout-controls">
+                    <footer className="modal-actions">
                       <button
-                        disabled={busy || !draft!.widgets.length}
-                        onClick={() => setPositioningTiles(true)}
+                        type="button"
+                        onClick={() => setDashboardSettingsDialog(undefined)}
                       >
-                        Position tiles
+                        Done
                       </button>
-                      <label className="checkbox-label">
-                        <input
-                          type="checkbox"
-                          checked={draft!.snapToGrid ?? false}
-                          disabled={busy}
-                          onChange={(e) => {
-                            const snapToGrid = e.target.checked;
-                            setDraft((d) => d && { ...d, snapToGrid });
-                          }}
-                        />
-                        Snap to canvas grid (20 px)
-                      </label>
-                      {(draft!.groupLayoutWidth || groups.length > 0) && (
-                        <button
-                          aria-pressed={arrangingGroups}
-                          disabled={busy || !resolution}
-                          onClick={() => {
-                            if (!draft!.groupLayoutWidth) {
-                              setDraft(
-                                (d) =>
-                                  d &&
-                                  fixedCanvasDashboard(
-                                    {
-                                      ...d,
-                                      groupLayoutWidth: resolution!.width,
-                                    },
-                                    containerRef.current,
-                                  ),
-                              );
-                            }
-                            setArrangingGroups((v) => !v);
-                          }}
-                        >
-                          {arrangingGroups
-                            ? 'Hide group handles'
-                            : 'Show group handles'}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <div className="editor-content-section">
-                    <div className="editor-section-heading">
-                      <h3>Add content</h3>
-                      <p>Choose what to place on the dashboard.</p>
-                    </div>
-                    <div
-                      className="editor-add-actions"
-                      role="group"
-                      aria-label="Add dashboard content"
-                    >
-                      <span className="editor-action-label">Measurements</span>
-                      <button
-                        className="primary"
-                        disabled={busy || draft!.widgets.length >= 100}
-                        onClick={() => addTile()}
-                      >
-                        ＋ Add tile
-                      </button>
-                      <button
-                        disabled={busy || draft!.widgets.length >= 100}
-                        onClick={() => setTotalEditor('new')}
-                      >
-                        ＋ Add total tile
-                      </button>
-                      <button
-                        disabled={busy || draft!.widgets.length >= 100}
-                        onClick={() => {
-                          setNewTileGroup(undefined);
-                          setGraphEditor('new');
-                        }}
-                      >
-                        ＋ Add graph tile
-                      </button>
-                      <button
-                        disabled={busy || draft!.widgets.length >= 100}
-                        onClick={() => setConsumptionEditor('new')}
-                      >
-                        ＋ Add consumption tile
-                      </button>
-                      <button
-                        disabled={busy || draft!.widgets.length >= 100}
-                        onClick={() => setLogEditor('new')}
-                      >
-                        ＋ Add log window
-                      </button>
-                      <button
-                        disabled={busy || draft!.widgets.length >= 100}
-                        onClick={() => {
-                          setNewTileGroup(undefined);
-                          setTileEditor('bulk');
-                        }}
-                      >
-                        ＋ Add multiple values
-                      </button>
-                      <span className="editor-action-label">Other</span>
-                      <button
-                        disabled={busy || draft!.widgets.length >= 100}
-                        onClick={() => setTextEditor('new')}
-                      >
-                        ＋ Add text tile
-                      </button>
-                      <button
-                        disabled={busy || draft!.widgets.length >= 100}
-                        onClick={() => setDateTimeEditor('new')}
-                      >
-                        ＋ Add date/time tile
-                      </button>
-                      <button
-                        disabled={busy || groups.length >= 50}
-                        onClick={() => setGroupEditor('new')}
-                      >
-                        ＋ Add group
-                      </button>
-                    </div>
-                  </div>
-                </section>
+                    </footer>
+                  </section>
+                </Modal>
               )}
-              {shown && (
+              {editing && dashboardSettingsDialog === 'shared' && (
+                <Modal
+                  labelledBy="dashboard-shared-settings-title"
+                  className="dashboard-settings-shell"
+                  onClose={() => setDashboardSettingsDialog(undefined)}
+                >
+                  <section className="modal dashboard-settings-modal">
+                    <h2 id="dashboard-shared-settings-title">
+                      Shared value settings
+                    </h2>
+                    <p className="muted">
+                      Set defaults for measurements used across this dashboard.
+                      Save the dashboard to keep them.
+                    </p>
+                    <div className="dashboard-settings-modal-body">
+                      <DashboardDefaultsEditor
+                        value={dashboardMeasurementDefaults(draft!)}
+                        widgets={draft!.widgets.filter(isMeasurementTile)}
+                        onChange={(measurementDefaults) =>
+                          setDraft(
+                            (d) =>
+                              d && {
+                                ...d,
+                                displayDefaults: undefined,
+                                measurementDefaults,
+                              },
+                          )
+                        }
+                      />
+                    </div>
+                    <footer className="modal-actions">
+                      <button
+                        type="button"
+                        onClick={() => setDashboardSettingsDialog(undefined)}
+                      >
+                        Done
+                      </button>
+                    </footer>
+                  </section>
+                </Modal>
+              )}
+              {shown && !editing && (
                 <div className="dashboard-meta">
                   <div>
                     <span
@@ -2600,192 +3015,244 @@ export default function App() {
                   </div>
                 </div>
               )}
-              <div
-                ref={containerRef}
-                className={`dashboard-grid ${editing ? 'editing' : ''}`}
-              >
-                <DashboardCanvas
-                  key={activeId}
-                  editing={editing}
-                  resolution={resolution}
-                  width={width}
-                  fitHeight={displayMode}
-                  fullscreen={displayMode && fullscreen.fullscreen}
+              <div className="dashboard-workspace">
+                <div
+                  ref={containerRef}
+                  className={`dashboard-grid ${editing ? 'editing' : ''}`}
+                  onPointerDown={marquee.onPointerDown}
+                  onClick={(event) => {
+                    if (!editing || marquee.wasDragged()) return;
+                    const target = event.target as HTMLElement;
+                    if (target.closest('button')) return;
+                    if (target.closest('.react-grid-item')) {
+                      setSelectedGroupId(undefined);
+                      return;
+                    }
+                    // Anywhere else in a group selects it; empty canvas clears.
+                    selectGroup(
+                      target.closest<HTMLElement>('[data-group-id]')?.dataset
+                        .groupId,
+                    );
+                  }}
                 >
-                  {(canvasScale) => (
-                    <>
-                      {booting ? (
-                        <div className="empty-state">
-                          <div className="empty-icon">◌</div>
-                          <h2>Loading your workspace…</h2>
-                        </div>
-                      ) : !shown ? (
-                        displayMode ? (
+                  <DashboardCanvas
+                    key={activeId}
+                    editing={editing}
+                    zoomSlot={zoomSlot}
+                    resolution={resolution}
+                    width={width}
+                    fitHeight={displayMode}
+                    fullscreen={displayMode && fullscreen.fullscreen}
+                  >
+                    {(canvasScale) => (
+                      <>
+                        {booting ? (
                           <div className="empty-state">
-                            <h2>Dashboard unavailable</h2>
-                            <p>
-                              This dashboard may have been deleted, or the link
-                              is missing a valid dashboard ID.
-                            </p>
-                            <a className="button-link" href="/">
-                              Choose a dashboard
-                            </a>
+                            <div className="empty-icon">◌</div>
+                            <h2>Loading your workspace…</h2>
                           </div>
-                        ) : (
-                          <div className="empty-state">
-                            <div className="empty-icon">▦</div>
-                            <span className="eyebrow">MAKE IT YOURS</span>
-                            <h2>Your first dashboard starts here</h2>
-                            <p>
-                              Choose your devices. Pick your measurements.
-                              <br />
-                              Keep the important numbers in view.
-                            </p>
-                            <button
-                              className="primary"
-                              onClick={() => {
-                                setNewName('');
-                                setDialog('create');
-                              }}
-                            >
-                              ＋ Create dashboard
-                            </button>
-                          </div>
-                        )
-                      ) : shown.widgets.length === 0 && groups.length === 0 ? (
-                        displayMode ? (
-                          <div className="empty-state">
-                            <h2>No values configured</h2>
-                            <p>This dashboard has no measurement tiles yet.</p>
-                          </div>
-                        ) : (
-                          <div className="empty-state">
-                            <div className="empty-icon">
-                              <Bolt />
+                        ) : !shown ? (
+                          displayMode ? (
+                            <div className="empty-state">
+                              <h2>Dashboard unavailable</h2>
+                              <p>
+                                This dashboard may have been deleted, or the
+                                link is missing a valid dashboard ID.
+                              </p>
+                              <a className="button-link" href="/">
+                                Choose a dashboard
+                              </a>
                             </div>
-                            <h2>A blank canvas for your energy</h2>
-                            <p>
-                              Add a measurement tile to start monitoring this
-                              dashboard.
-                            </p>
-                            <button
-                              className="primary"
-                              onClick={() => {
-                                if (!editing) {
-                                  setRotationSeconds(0);
-                                  setDraft(
-                                    fixedCanvasDashboard(
-                                      editableDashboard(active!),
-                                      containerRef.current,
-                                    ),
-                                  );
-                                }
-                                addTile();
+                          ) : (
+                            <div className="empty-state">
+                              <div className="empty-icon">▦</div>
+                              <span className="eyebrow">MAKE IT YOURS</span>
+                              <h2>Your first dashboard starts here</h2>
+                              <p>
+                                Choose your devices. Pick your measurements.
+                                <br />
+                                Keep the important numbers in view.
+                              </p>
+                              <button
+                                className="primary"
+                                onClick={() => {
+                                  setNewName('');
+                                  setDialog('create');
+                                }}
+                              >
+                                ＋ Create dashboard
+                              </button>
+                            </div>
+                          )
+                        ) : shown.widgets.length === 0 &&
+                          groups.length === 0 ? (
+                          displayMode ? (
+                            <div className="empty-state">
+                              <h2>No values configured</h2>
+                              <p>
+                                This dashboard has no measurement tiles yet.
+                              </p>
+                            </div>
+                          ) : (
+                            <div className="empty-state">
+                              <div className="empty-icon">
+                                <Bolt />
+                              </div>
+                              <h2>A blank canvas for your energy</h2>
+                              <p>
+                                Add a measurement tile to start monitoring this
+                                dashboard.
+                              </p>
+                              <button
+                                className="primary"
+                                onClick={() => {
+                                  if (!editing) {
+                                    setRotationSeconds(0);
+                                    setDraft(
+                                      fixedCanvasDashboard(
+                                        editableDashboard(active!),
+                                        containerRef.current,
+                                      ),
+                                    );
+                                  }
+                                  addTile();
+                                }}
+                              >
+                                ＋ Add your first tile
+                              </button>
+                            </div>
+                          )
+                        ) : (
+                          mounted && (
+                            <GroupArrangement
+                              sections={sections}
+                              designWidth={shown.groupLayoutWidth}
+                              canvasHeight={resolution?.height}
+                              ungroupedOnCanvas={
+                                shown.ungroupedOnCanvas ?? false
+                              }
+                              width={gridWidth}
+                              canvasScale={canvasScale}
+                              snapToGrid={shown.snapToGrid ?? false}
+                              arranging={editing && arrangingGroups && !busy}
+                              onChange={(layout) => {
+                                if (!editing || !arrangingGroups) return;
+                                setDraft((d) => {
+                                  if (!d) return d;
+                                  const groups = (d.groups ?? []).map((g) => {
+                                    const p = layout.find((p) => p.i === g.id);
+                                    return p
+                                      ? {
+                                          ...g,
+                                          placement: {
+                                            x: p.x,
+                                            y: p.y,
+                                            scale: p.scale,
+                                          },
+                                        }
+                                      : g;
+                                  });
+                                  return JSON.stringify(groups) ===
+                                    JSON.stringify(d.groups)
+                                    ? d
+                                    : { ...d, groups };
+                                });
                               }}
                             >
-                              ＋ Add your first tile
-                            </button>
-                          </div>
-                        )
-                      ) : (
-                        mounted && (
-                          <GroupArrangement
-                            sections={sections}
-                            designWidth={shown.groupLayoutWidth}
-                            canvasHeight={resolution?.height}
-                            ungroupedOnCanvas={shown.ungroupedOnCanvas ?? false}
-                            width={gridWidth}
-                            canvasScale={canvasScale}
-                            snapToGrid={shown.snapToGrid ?? false}
-                            arranging={editing && arrangingGroups && !busy}
-                            onChange={(layout) => {
-                              if (!editing || !arrangingGroups) return;
-                              setDraft((d) => {
-                                if (!d) return d;
-                                const groups = (d.groups ?? []).map((g) => {
-                                  const p = layout.find((p) => p.i === g.id);
-                                  return p
-                                    ? {
-                                        ...g,
-                                        placement: {
-                                          x: p.x,
-                                          y: p.y,
-                                          scale: p.scale,
-                                        },
-                                      }
-                                    : g;
-                                });
-                                return JSON.stringify(groups) ===
-                                  JSON.stringify(d.groups)
-                                  ? d
-                                  : { ...d, groups };
-                              });
-                            }}
-                          >
-                            {(section, _index, groupScale) => (
-                              <section
-                                key={section.group?.id ?? 'ungrouped'}
-                                data-ungrouped={
-                                  !section.group ? true : undefined
-                                }
-                                className={
-                                  section.group
-                                    ? 'value-group padded-group'
-                                    : groups.length &&
-                                        !(
-                                          shown.groupLayoutWidth &&
-                                          shown.ungroupedOnCanvas
-                                        )
-                                      ? 'value-group'
-                                      : 'ungrouped-grid'
-                                }
-                                aria-label={
-                                  section.group?.title ?? 'Ungrouped values'
-                                }
-                                style={
-                                  {
-                                    backgroundColor:
-                                      section.group?.backgroundColor,
-                                    '--group-text-color': groupTextColor(
-                                      section.group?.backgroundColor,
-                                    ),
-                                    ...(section.group && section.widgets.length
-                                      ? {
-                                          width:
-                                            (Math.max(
-                                              ...section.widgets.map(
-                                                (w) => w.x + w.w,
-                                              ),
-                                            ) *
-                                              ((shown.groupLayoutWidth ??
-                                                gridWidth) -
-                                                40 +
-                                                20)) /
-                                              12 -
-                                            20 +
-                                            40,
+                              {(section, _index, groupScale) => (
+                                <section
+                                  key={section.group?.id ?? 'ungrouped'}
+                                  data-group-id={section.group?.id}
+                                  tabIndex={
+                                    editing && section.group ? 0 : undefined
+                                  }
+                                  aria-keyshortcuts={
+                                    editing && section.group
+                                      ? 'Enter Space'
+                                      : undefined
+                                  }
+                                  onKeyDown={(event) => {
+                                    if (
+                                      !editing ||
+                                      busy ||
+                                      !section.group ||
+                                      event.target !== event.currentTarget ||
+                                      event.ctrlKey ||
+                                      event.metaKey ||
+                                      event.altKey
+                                    )
+                                      return;
+                                    if (event.key === 'Enter') {
+                                      event.preventDefault();
+                                      setGroupEditor(section.group);
+                                    } else if (event.key === ' ') {
+                                      event.preventDefault();
+                                      selectGroup(section.group.id);
+                                    }
+                                  }}
+                                  data-ungrouped={
+                                    !section.group ? true : undefined
+                                  }
+                                  className={
+                                    section.group
+                                      ? `value-group padded-group ${section.group.id === selectedGroup?.id ? 'group-selected' : ''}`
+                                      : groups.length &&
+                                          !(
+                                            shown.groupLayoutWidth &&
+                                            shown.ungroupedOnCanvas
+                                          )
+                                        ? 'value-group'
+                                        : 'ungrouped-grid'
+                                  }
+                                  aria-label={
+                                    section.group?.title ?? 'Ungrouped values'
+                                  }
+                                  style={
+                                    {
+                                      backgroundColor:
+                                        section.group?.backgroundColor,
+                                      // Screen pixels, whatever the canvas and
+                                      // group scale are.
+                                      '--screen-px': `${1 / (canvasScale * groupScale)}px`,
+                                      '--group-text-color': groupTextColor(
+                                        section.group?.backgroundColor,
+                                      ),
+                                      ...(section.group &&
+                                      section.widgets.length
+                                        ? {
+                                            width:
+                                              (Math.max(
+                                                ...section.widgets.map(
+                                                  (w) => w.x + w.w,
+                                                ),
+                                              ) *
+                                                ((shown.groupLayoutWidth ??
+                                                  gridWidth) -
+                                                  40 +
+                                                  20)) /
+                                                12 -
+                                              20 +
+                                              40,
+                                          }
+                                        : {}),
+                                    } as CSSProperties
+                                  }
+                                >
+                                  {groups.length > 0 &&
+                                    (section.group ||
+                                      !(
+                                        shown.groupLayoutWidth &&
+                                        shown.ungroupedOnCanvas
+                                      )) &&
+                                    section.group?.showTitle !== false && (
+                                      <header
+                                        className="group-heading"
+                                        style={
+                                          {
+                                            '--group-font-size': `${section.group?.fontSize ?? 20}px`,
+                                          } as CSSProperties
                                         }
-                                      : {}),
-                                  } as CSSProperties
-                                }
-                              >
-                                {groups.length > 0 &&
-                                  (section.group ||
-                                    !(
-                                      shown.groupLayoutWidth &&
-                                      shown.ungroupedOnCanvas
-                                    )) &&
-                                  (editing ||
-                                    section.group?.showTitle !== false) && (
-                                    <header
-                                      className="group-heading"
-                                      style={
-                                        {
-                                          '--group-font-size': `${section.group?.showTitle === false ? 20 : (section.group?.fontSize ?? 20)}px`,
-                                        } as CSSProperties
-                                      }
-                                    >
-                                      {section.group?.showTitle !== false && (
+                                      >
                                         <div>
                                           <h2>
                                             {section.group?.title ??
@@ -2798,334 +3265,278 @@ export default function App() {
                                               : 's'}
                                           </span>
                                         </div>
-                                      )}
-                                      {editing && (
-                                        <div className="group-actions">
-                                          {section.group && (
-                                            <>
-                                              <button
-                                                aria-label={`Edit group ${section.group.title}`}
-                                                disabled={busy}
-                                                onClick={() =>
-                                                  setGroupEditor(section.group)
-                                                }
-                                              >
-                                                Edit group
-                                              </button>
-                                              <button
-                                                aria-label={`Copy group ${section.group.title}`}
-                                                disabled={busy}
-                                                onClick={() =>
-                                                  setCopyingGroup(section.group)
-                                                }
-                                              >
-                                                Copy group
-                                              </button>
-                                            </>
-                                          )}
+                                      </header>
+                                    )}
+                                  {section.widgets.length === 0 ? (
+                                    <div className="group-empty">
+                                      <span>No tiles in this group yet.</span>
+                                      {editing &&
+                                        section.group &&
+                                        canvasScale * groupScale >=
+                                          EMPTY_GROUP_BUTTON_SCALE && (
                                           <button
+                                            type="button"
+                                            aria-label={`Add value to ${section.group.title}`}
                                             disabled={
                                               busy ||
                                               draft!.widgets.length >= 100
                                             }
                                             onClick={() =>
-                                              addTile(section.group?.id)
+                                              addTile(section.group!.id)
                                             }
                                           >
                                             ＋ Add value
                                           </button>
-                                          <button
-                                            disabled={
-                                              busy ||
-                                              draft!.widgets.length >= 100
+                                        )}
+                                    </div>
+                                  ) : (
+                                    <CanvasTileGrid
+                                      key={placementRevision}
+                                      rearrange={Boolean(section.group)}
+                                      linkedTiles={validTileLinks(
+                                        shown.tileLinks,
+                                        shown.widgets,
+                                      ).filter((link) =>
+                                        section.widgets.some(
+                                          (widget) => widget.id === link[0],
+                                        ),
+                                      )}
+                                      canvasPlacement={
+                                        shown.snapToGrid !== undefined ||
+                                        (!section.group &&
+                                          Boolean(
+                                            shown.groupLayoutWidth &&
+                                            shown.ungroupedOnCanvas,
+                                          ))
+                                      }
+                                      snapToGrid={shown.snapToGrid ?? false}
+                                      canvasScale={canvasScale}
+                                      canvasHeight={resolution?.height}
+                                      canvasBottomInset={
+                                        section.group ? 20 * groupScale : 0
+                                      }
+                                      groupScale={groupScale}
+                                      width={
+                                        section.group
+                                          ? (shown.groupLayoutWidth ??
+                                              gridWidth) - 40
+                                          : gridWidth
+                                      }
+                                      positionStrategy={{
+                                        ...transformStrategy,
+                                        scale: canvasScale * groupScale,
+                                      }}
+                                      layout={layoutFor(section.widgets)}
+                                      gridConfig={{
+                                        cols: 12,
+                                        rowHeight: 72,
+                                        margin: [20, 20],
+                                        containerPadding: [0, 0],
+                                      }}
+                                      dragConfig={{
+                                        enabled: editing && !busy,
+                                        handle: '.drag-handle',
+                                      }}
+                                      resizeConfig={{
+                                        enabled: editing && !busy,
+                                      }}
+                                      onLayoutChange={(layout) =>
+                                        updateLayout(layout, section.group?.id)
+                                      }
+                                    >
+                                      {section.widgets.map((widget) => {
+                                        const selected =
+                                          editing &&
+                                          selectedTileIds.includes(widget.id);
+                                        return (
+                                          <div
+                                            key={widget.id}
+                                            data-testid={`tile-${widget.id}`}
+                                            role={editing ? 'group' : undefined}
+                                            aria-label={`Tile ${tileName(widget)}`}
+                                            className={
+                                              selected
+                                                ? 'tile-selected'
+                                                : undefined
                                             }
-                                            onClick={() => {
-                                              setNewTileGroup(
-                                                section.group?.id,
-                                              );
-                                              setGraphEditor('new');
+                                            onClickCapture={(event) => {
+                                              if (!editing || !event.shiftKey)
+                                                return;
+                                              event.preventDefault();
+                                              event.stopPropagation();
+                                              toggleTileSelection(widget.id);
+                                            }}
+                                            onClick={(event) => {
+                                              if (!editing || event.shiftKey)
+                                                return;
+                                              setSelectedTileIds([widget.id]);
+                                              if (configuredTile)
+                                                configureTile(widget);
+                                            }}
+                                            onDoubleClick={() => {
+                                              if (editing && !busy)
+                                                configureTile(widget);
+                                            }}
+                                            onKeyDown={(event) => {
+                                              if (
+                                                !editing ||
+                                                busy ||
+                                                event.target !==
+                                                  event.currentTarget ||
+                                                event.ctrlKey ||
+                                                event.metaKey ||
+                                                event.altKey
+                                              )
+                                                return;
+                                              if (event.key === 'Enter') {
+                                                event.preventDefault();
+                                                configureTile(widget);
+                                              } else if (event.key === ' ') {
+                                                event.preventDefault();
+                                                toggleTileSelection(widget.id);
+                                              }
                                             }}
                                           >
-                                            ＋ Add graph
-                                          </button>
-                                        </div>
-                                      )}
-                                    </header>
-                                  )}
-                                {section.widgets.length === 0 ? (
-                                  <div className="group-empty">
-                                    No tiles in this group yet.
-                                    {editing && (
-                                      <span>
-                                        {' '}
-                                        Use “Add value” or “Add graph” to add
-                                        tiles to this group.
-                                      </span>
-                                    )}
-                                  </div>
-                                ) : (
-                                  <CanvasTileGrid
-                                    key={placementRevision}
-                                    rearrange={Boolean(section.group)}
-                                    linkedTiles={validTileLinks(
-                                      shown.tileLinks,
-                                      shown.widgets,
-                                    ).filter((link) =>
-                                      section.widgets.some(
-                                        (widget) => widget.id === link[0],
-                                      ),
-                                    )}
-                                    canvasPlacement={
-                                      shown.snapToGrid !== undefined ||
-                                      (!section.group &&
-                                        Boolean(
-                                          shown.groupLayoutWidth &&
-                                          shown.ungroupedOnCanvas,
-                                        ))
-                                    }
-                                    snapToGrid={shown.snapToGrid ?? false}
-                                    canvasScale={canvasScale}
-                                    canvasHeight={resolution?.height}
-                                    canvasBottomInset={
-                                      section.group ? 20 * groupScale : 0
-                                    }
-                                    groupScale={groupScale}
-                                    width={
-                                      section.group
-                                        ? (shown.groupLayoutWidth ??
-                                            gridWidth) - 40
-                                        : gridWidth
-                                    }
-                                    positionStrategy={{
-                                      ...transformStrategy,
-                                      scale: canvasScale * groupScale,
-                                    }}
-                                    layout={layoutFor(section.widgets)}
-                                    gridConfig={{
-                                      cols: 12,
-                                      rowHeight: 72,
-                                      margin: [20, 20],
-                                      containerPadding: [0, 0],
-                                    }}
-                                    dragConfig={{
-                                      enabled: editing && !busy,
-                                      handle: '.drag-handle',
-                                    }}
-                                    resizeConfig={{
-                                      enabled: editing && !busy,
-                                    }}
-                                    onLayoutChange={(layout) =>
-                                      updateLayout(layout, section.group?.id)
-                                    }
-                                  >
-                                    {section.widgets.map((widget) => {
-                                      const selected =
-                                        editing &&
-                                        selectedTileIds.includes(widget.id);
-                                      const canDup =
-                                        !busy &&
-                                        (draft?.widgets.length ?? 0) < 100;
-                                      return (
-                                        <div
-                                          key={widget.id}
-                                          data-testid={`tile-${widget.id}`}
-                                          aria-label={`Tile ${widget.label}`}
-                                          className={
-                                            selected
-                                              ? 'tile-selected'
-                                              : undefined
-                                          }
-                                          onClickCapture={(event) => {
-                                            if (!editing || !event.shiftKey)
-                                              return;
-                                            event.preventDefault();
-                                            event.stopPropagation();
-                                            setSelectedTileIds((ids) =>
-                                              ids.includes(widget.id)
-                                                ? ids.filter(
-                                                    (id) => id !== widget.id,
-                                                  )
-                                                : [...ids, widget.id],
-                                            );
-                                          }}
-                                        >
-                                          {'kind' in widget &&
-                                          widget.kind === 'log' ? (
-                                            <LogTileView
-                                              widget={widget}
-                                              events={events}
-                                              editing={editing}
-                                              onEdit={() =>
-                                                setLogEditor(widget)
-                                              }
-                                              onDuplicate={() =>
-                                                duplicateTiles([widget.id])
-                                              }
-                                              canDuplicate={canDup}
-                                              onRemove={() =>
-                                                removeTiles([widget.id])
-                                              }
-                                            />
-                                          ) : isConsumptionTile(widget) ? (
-                                            <ConsumptionTileView
-                                              widget={widget}
-                                              dashboardId={shown.id}
-                                              dashboardRevision={shown.revision}
-                                              sourceRevision={
-                                                config?.sourceRevision
-                                              }
-                                              ready={Boolean(
-                                                active?.widgets.some(
-                                                  (saved) =>
-                                                    isConsumptionTile(saved) &&
-                                                    saved.id === widget.id &&
-                                                    bindingKey(
-                                                      saved.binding,
-                                                    ) ===
-                                                      bindingKey(
-                                                        widget.binding,
+                                            {'kind' in widget &&
+                                            widget.kind === 'log' ? (
+                                              <LogTileView
+                                                widget={widget}
+                                                events={events}
+                                                editing={editing}
+                                              />
+                                            ) : isConsumptionTile(widget) ? (
+                                              <ConsumptionTileView
+                                                widget={widget}
+                                                dashboardId={shown.id}
+                                                dashboardRevision={
+                                                  shown.revision
+                                                }
+                                                sourceRevision={
+                                                  config?.sourceRevision
+                                                }
+                                                ready={Boolean(
+                                                  active?.widgets.some(
+                                                    (saved) =>
+                                                      isConsumptionTile(
+                                                        saved,
                                                       ) &&
-                                                    saved.unit === widget.unit,
-                                                ),
-                                              )}
-                                              now={now}
-                                              editing={editing}
-                                              onEdit={() =>
-                                                setConsumptionEditor(widget)
-                                              }
-                                              onDuplicate={() =>
-                                                duplicateTiles([widget.id])
-                                              }
-                                              canDuplicate={canDup}
-                                              onRemove={() =>
-                                                removeTiles([widget.id])
-                                              }
-                                            />
-                                          ) : isGraphTile(widget) ? (
-                                            <GraphTileView
-                                              widget={widget}
-                                              history={graphHistory}
-                                              readings={readings}
-                                              error={readingError}
-                                              staleMs={config?.staleMs ?? 60000}
-                                              now={now}
-                                              editing={editing}
-                                              onEdit={() =>
-                                                setGraphEditor(widget)
-                                              }
-                                              onDuplicate={() =>
-                                                duplicateTiles([widget.id])
-                                              }
-                                              canDuplicate={canDup}
-                                              onRemove={() =>
-                                                removeTiles([widget.id])
-                                              }
-                                            />
-                                          ) : !isMeasurementTile(widget) &&
-                                            !isTotalTile(widget) ? (
-                                            <TextTileView
-                                              widget={widget}
-                                              editing={editing}
-                                              content={
-                                                widget.kind === 'datetime'
-                                                  ? dateTimeContent(widget, now)
-                                                  : undefined
-                                              }
-                                              onEdit={() =>
-                                                widget.kind === 'datetime'
-                                                  ? setDateTimeEditor(widget)
-                                                  : setTextEditor(widget)
-                                              }
-                                              onDuplicate={() =>
-                                                duplicateTiles([widget.id])
-                                              }
-                                              canDuplicate={canDup}
-                                              onRemove={() =>
-                                                removeTiles([widget.id])
-                                              }
-                                            />
-                                          ) : (
-                                            <Tile
-                                              widget={widget}
-                                              defaults={
-                                                isMeasurementTile(widget)
-                                                  ? defaultsForMeasurement(
-                                                      shownMeasurementDefaults,
-                                                      widget.binding
-                                                        .measurement,
-                                                      widget.unit,
-                                                    )
-                                                  : undefined
-                                              }
-                                              reading={
-                                                isTotalTile(widget)
-                                                  ? readings.length
-                                                    ? totalReading(
+                                                      saved.id === widget.id &&
+                                                      bindingKey(
+                                                        saved.binding,
+                                                      ) ===
+                                                        bindingKey(
+                                                          widget.binding,
+                                                        ) &&
+                                                      saved.unit ===
+                                                        widget.unit,
+                                                  ),
+                                                )}
+                                                now={now}
+                                                editing={editing}
+                                              />
+                                            ) : isGraphTile(widget) ? (
+                                              <GraphTileView
+                                                widget={widget}
+                                                history={graphHistory}
+                                                readings={readings}
+                                                error={readingError}
+                                                staleMs={
+                                                  config?.staleMs ?? 60000
+                                                }
+                                                now={now}
+                                                editing={editing}
+                                              />
+                                            ) : !isMeasurementTile(widget) &&
+                                              !isTotalTile(widget) ? (
+                                              <TextTileView
+                                                widget={widget}
+                                                editing={editing}
+                                                content={
+                                                  widget.kind === 'datetime'
+                                                    ? dateTimeContent(
                                                         widget,
-                                                        readings,
+                                                        now,
                                                       )
                                                     : undefined
-                                                  : readingsByKey.get(
-                                                      bindingKey(
-                                                        widget.binding,
-                                                      ),
-                                                    )
-                                              }
-                                              graphSamples={
-                                                isMeasurementTile(widget)
-                                                  ? graphHistory[
-                                                      bindingKey(widget.binding)
-                                                    ]
-                                                  : undefined
-                                              }
-                                              editing={editing}
-                                              loading={loading}
-                                              error={readingError}
-                                              staleMs={config?.staleMs ?? 60000}
-                                              now={now}
-                                              onEdit={() =>
-                                                isTotalTile(widget)
-                                                  ? setTotalEditor(widget)
-                                                  : widget.display === 'graph'
-                                                    ? setGraphEditor(
-                                                        editableGraphFromLegacy(
+                                                }
+                                              />
+                                            ) : (
+                                              <Tile
+                                                widget={widget}
+                                                defaults={
+                                                  isMeasurementTile(widget)
+                                                    ? defaultsForMeasurement(
+                                                        shownMeasurementDefaults,
+                                                        widget.binding
+                                                          .measurement,
+                                                        widget.unit,
+                                                      )
+                                                    : undefined
+                                                }
+                                                reading={
+                                                  isTotalTile(widget)
+                                                    ? readings.length
+                                                      ? totalReading(
                                                           widget,
+                                                          readings,
+                                                        )
+                                                      : undefined
+                                                    : readingsByKey.get(
+                                                        bindingKey(
+                                                          widget.binding,
                                                         ),
                                                       )
-                                                    : setTileEditor(widget)
-                                              }
-                                              onDuplicate={() =>
-                                                duplicateTiles([widget.id])
-                                              }
-                                              canDuplicate={canDup}
-                                              onRemove={() =>
-                                                removeTiles([widget.id])
-                                              }
-                                            />
-                                          )}
-                                        </div>
-                                      );
-                                    })}
-                                  </CanvasTileGrid>
-                                )}
-                              </section>
-                            )}
-                          </GroupArrangement>
-                        )
-                      )}
-                    </>
-                  )}
-                </DashboardCanvas>
+                                                }
+                                                graphSamples={
+                                                  isMeasurementTile(widget)
+                                                    ? graphHistory[
+                                                        bindingKey(
+                                                          widget.binding,
+                                                        )
+                                                      ]
+                                                    : undefined
+                                                }
+                                                editing={editing}
+                                                loading={loading}
+                                                error={readingError}
+                                                staleMs={
+                                                  config?.staleMs ?? 60000
+                                                }
+                                                now={now}
+                                              />
+                                            )}
+                                          </div>
+                                        );
+                                      })}
+                                    </CanvasTileGrid>
+                                  )}
+                                </section>
+                              )}
+                            </GroupArrangement>
+                          )
+                        )}
+                      </>
+                    )}
+                  </DashboardCanvas>
+                </div>
+                {editing && configuredTile && (
+                  <div
+                    ref={setPanelSlot}
+                    className="tile-panel-slot"
+                    data-side={panelSide}
+                  />
+                )}
               </div>
             </>
           )}
         </main>
       </div>
+      {marquee.box && <div className="marquee" style={marquee.box} />}
       {editing &&
         draft &&
         selectedTileIds.length > 0 &&
         (() => {
-          const selectedWidgets = draft.widgets.filter((w) =>
+          const selectedWidgets = shown!.widgets.filter((w) =>
             selectedTileIds.includes(w.id),
           );
           const sameSection =
@@ -3144,35 +3555,54 @@ export default function App() {
               aria-label="Selected tiles actions"
             >
               <strong>
-                {selectedTileIds.length}{' '}
-                {selectedTileIds.length === 1 ? 'tile' : 'tiles'} selected
+                {selectedWidgets.length === 1
+                  ? tileName(selectedWidgets[0])
+                  : `${selectedTileIds.length} tiles selected`}
               </strong>
+              {selectedWidgets.length === 1 && (
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={busy}
+                  onClick={() => configureTile(selectedWidgets[0])}
+                >
+                  Configure
+                </button>
+              )}
               {sameSection && (
                 <>
-                  <button
-                    type="button"
-                    onClick={() => alignSelectedTiles('left')}
-                  >
-                    Align left
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => alignSelectedTiles('top')}
-                  >
-                    Align top
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => alignSelectedTiles('right')}
-                  >
-                    Align right
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => alignSelectedTiles('bottom')}
-                  >
-                    Align bottom
-                  </button>
+                  <span className="icon-buttons">
+                    {(['left', 'top', 'right', 'bottom'] as const).map(
+                      (side) => (
+                        <button
+                          key={side}
+                          type="button"
+                          aria-label={`Align ${side}`}
+                          title={`Align ${side}`}
+                          onClick={() => alignSelectedTiles(side)}
+                        >
+                          <AlignIcon shape={side} />
+                        </button>
+                      ),
+                    )}
+                    {selectedWidgets.length > 2 &&
+                      (['horizontal', 'vertical'] as const).map((direction) => {
+                        const spaced = distributeSelected(direction);
+                        const name = `Space evenly ${direction === 'horizontal' ? 'across' : 'down'}`;
+                        return (
+                          <button
+                            key={direction}
+                            type="button"
+                            aria-label={name}
+                            title={'error' in spaced ? spaced.error : name}
+                            disabled={'error' in spaced}
+                            onClick={() => distributeSelectedTiles(direction)}
+                          >
+                            <AlignIcon shape={direction} />
+                          </button>
+                        );
+                      })}
+                  </span>
                   <button type="button" onClick={matchSelectedTileSizes}>
                     Match size
                   </button>
@@ -3256,116 +3686,131 @@ export default function App() {
             </div>
           );
         })()}
-      {dateTimeEditor && draft && (
-        <DateTimeTileEditor
-          initial={dateTimeEditor === 'new' ? undefined : dateTimeEditor}
-          groups={draft.groups ?? []}
-          onClose={() => setDateTimeEditor(undefined)}
-          onSave={(widget) => {
-            setDraft(
-              (d) => d && saveCanvasWidget(d, widget, containerRef.current),
-            );
-            setDateTimeEditor(undefined);
-          }}
-        />
+      {selectedGroup && draft && (
+        <div
+          className="canvas-selection-bar"
+          role="toolbar"
+          aria-label="Selected group actions"
+        >
+          <strong>{selectedGroup.title}</strong>
+          <button
+            type="button"
+            className="primary"
+            aria-label={`Edit group ${selectedGroup.title}`}
+            disabled={busy}
+            onClick={() => setGroupEditor(selectedGroup)}
+          >
+            Edit group
+          </button>
+          <button
+            type="button"
+            aria-label={`Copy group ${selectedGroup.title}`}
+            disabled={busy}
+            onClick={() => setCopyingGroup(selectedGroup)}
+          >
+            Copy group
+          </button>
+          <button
+            type="button"
+            disabled={busy || draft.widgets.length >= 100}
+            onClick={() => addTile(selectedGroup.id)}
+          >
+            ＋ Add value
+          </button>
+          <button
+            type="button"
+            disabled={busy || draft.widgets.length >= 100}
+            onClick={() => {
+              leaveTileSettings();
+              setNewTileGroup(selectedGroup.id);
+              setGraphEditor('new');
+            }}
+          >
+            ＋ Add graph
+          </button>
+          <button type="button" onClick={() => selectGroup(undefined)}>
+            Clear
+          </button>
+        </div>
       )}
-      {totalEditor && draft && (
-        <TotalTileEditor
-          initial={totalEditor === 'new' ? undefined : totalEditor}
-          widgets={draft.widgets}
-          groups={draft.groups ?? []}
-          defaultProject={readingBindings(draft.widgets)[0]?.project}
-          onClose={() => setTotalEditor(undefined)}
-          onSave={(widget) => {
-            setDraft(
-              (d) => d && saveCanvasWidget(d, widget, containerRef.current),
-            );
-            setTotalEditor(undefined);
-          }}
-        />
-      )}
-      {graphEditor && draft && (
-        <GraphTileEditor
-          initial={graphEditor === 'new' ? undefined : graphEditor}
-          groups={draft.groups ?? []}
-          defaultProject={readingBindings(draft.widgets)[0]?.project}
-          defaultGroupId={newTileGroup}
-          onClose={() => {
-            setGraphEditor(undefined);
-            setNewTileGroup(undefined);
-          }}
-          onSave={(widget) => {
-            setDraft(
-              (d) => d && saveCanvasWidget(d, widget, containerRef.current),
-            );
-            setGraphEditor(undefined);
-            setNewTileGroup(undefined);
-          }}
-        />
-      )}
-      {consumptionEditor && draft && (
-        <ConsumptionTileEditor
-          initial={consumptionEditor === 'new' ? undefined : consumptionEditor}
-          groups={draft.groups ?? []}
-          defaultProject={readingBindings(draft.widgets)[0]?.project}
-          onClose={() => setConsumptionEditor(undefined)}
-          onSave={(widget) => {
-            setDraft(
-              (d) => d && saveCanvasWidget(d, widget, containerRef.current),
-            );
-            setConsumptionEditor(undefined);
-          }}
-        />
-      )}
-      {logEditor && draft && (
-        <LogTileEditor
-          initial={logEditor === 'new' ? undefined : logEditor}
-          groups={draft.groups ?? []}
-          onClose={() => setLogEditor(undefined)}
-          onSave={(widget) => {
-            setDraft(
-              (d) => d && saveCanvasWidget(d, widget, containerRef.current),
-            );
-            setLogEditor(undefined);
-          }}
-        />
-      )}
-      {textEditor && draft && (
-        <TextTileEditor
-          initial={textEditor === 'new' ? undefined : textEditor}
-          groups={draft.groups ?? []}
-          onClose={() => setTextEditor(undefined)}
-          onSave={(widget) => {
-            setDraft(
-              (d) => d && saveCanvasWidget(d, widget, containerRef.current),
-            );
-            setTextEditor(undefined);
-          }}
-        />
-      )}
-      {tileEditor &&
-        tileEditor !== 'bulk' &&
-        draft &&
-        (tileEditor === 'new' || isMeasurementTile(tileEditor)) && (
-          <WidgetEditor
-            initial={tileEditor === 'new' ? undefined : tileEditor}
+      <TilePanelContext value={configuredTile ? tilePanel : undefined}>
+        {dateTimeEditor && draft && (
+          <DateTimeTileEditor
+            key={configuredTile?.id ?? 'new'}
+            initial={dateTimeEditor === 'new' ? undefined : dateTimeEditor}
             groups={draft.groups ?? []}
-            defaultProject={readingBindings(draft.widgets)[0]?.project}
-            measurementDefaults={dashboardMeasurementDefaults(draft)}
-            defaultGroupId={newTileGroup}
-            onClose={() => {
-              setTileEditor(undefined);
-              setNewTileGroup(undefined);
-            }}
-            onSave={(widget) => {
-              setDraft(
-                (d) => d && saveCanvasWidget(d, widget, containerRef.current),
-              );
-              setTileEditor(undefined);
-              setNewTileGroup(undefined);
-            }}
+            onClose={closeTileEditors}
+            onSave={applyTile}
           />
         )}
+        {totalEditor && draft && (
+          <TotalTileEditor
+            key={configuredTile?.id ?? 'new'}
+            initial={totalEditor === 'new' ? undefined : totalEditor}
+            widgets={draft.widgets}
+            groups={draft.groups ?? []}
+            defaultProject={readingBindings(draft.widgets)[0]?.project}
+            onClose={closeTileEditors}
+            onSave={applyTile}
+          />
+        )}
+        {graphEditor && draft && (
+          <GraphTileEditor
+            key={configuredTile?.id ?? 'new'}
+            initial={graphEditor === 'new' ? undefined : graphEditor}
+            groups={draft.groups ?? []}
+            defaultProject={readingBindings(draft.widgets)[0]?.project}
+            defaultGroupId={newTileGroup}
+            onClose={closeTileEditors}
+            onSave={applyTile}
+          />
+        )}
+        {consumptionEditor && draft && (
+          <ConsumptionTileEditor
+            key={configuredTile?.id ?? 'new'}
+            initial={
+              consumptionEditor === 'new' ? undefined : consumptionEditor
+            }
+            groups={draft.groups ?? []}
+            defaultProject={readingBindings(draft.widgets)[0]?.project}
+            onClose={closeTileEditors}
+            onSave={applyTile}
+          />
+        )}
+        {logEditor && draft && (
+          <LogTileEditor
+            key={configuredTile?.id ?? 'new'}
+            initial={logEditor === 'new' ? undefined : logEditor}
+            groups={draft.groups ?? []}
+            onClose={closeTileEditors}
+            onSave={applyTile}
+          />
+        )}
+        {textEditor && draft && (
+          <TextTileEditor
+            key={configuredTile?.id ?? 'new'}
+            initial={textEditor === 'new' ? undefined : textEditor}
+            groups={draft.groups ?? []}
+            onClose={closeTileEditors}
+            onSave={applyTile}
+          />
+        )}
+        {tileEditor &&
+          tileEditor !== 'bulk' &&
+          draft &&
+          (tileEditor === 'new' || isMeasurementTile(tileEditor)) && (
+            <WidgetEditor
+              key={configuredTile?.id ?? 'new'}
+              initial={tileEditor === 'new' ? undefined : tileEditor}
+              groups={draft.groups ?? []}
+              defaultProject={readingBindings(draft.widgets)[0]?.project}
+              measurementDefaults={dashboardMeasurementDefaults(draft)}
+              defaultGroupId={newTileGroup}
+              onClose={closeTileEditors}
+              onSave={applyTile}
+            />
+          )}
+      </TilePanelContext>
       {tileEditor === 'bulk' && draft && (
         <BulkWidgetEditor
           widgets={draft.widgets}
@@ -3417,6 +3862,8 @@ export default function App() {
                 ? applyTileSize(updated, tileSize, group.id)
                 : updated;
             });
+            // Offer the new group's actions, such as adding values, right away.
+            if (groupEditor === 'new') selectGroup(group.id);
             setGroupEditor(undefined);
           }}
           onRemove={(group) => {
@@ -3494,6 +3941,10 @@ export default function App() {
                     });
                     setDashboards((ds) => [created, ...ds]);
                     setActiveId(created.id);
+                    setHistoryOpen(false);
+                    setEventHistoryOpen(false);
+                    setDeviceHistoryOpen(false);
+                    setSettingsNavigationOpen(false);
                     setDraft(
                       fixedCanvasDashboard(editableDashboard(created), null),
                     );
@@ -3503,6 +3954,7 @@ export default function App() {
                       method: 'DELETE',
                       body: JSON.stringify({ revision: active.revision }),
                     });
+                    clearDraft(deletedId);
                     setDashboards((ds) => {
                       const remaining = ds.filter((d) => d.id !== deletedId);
                       setActiveId((current) =>
@@ -3578,6 +4030,7 @@ export default function App() {
         <CollectorSettingsDialog
           source={config?.source}
           onClose={() => setCollectorSettingsOpen(false)}
+          onSaved={() => setHistoryVersion((version) => version + 1)}
           onDeleted={() => setHistoryVersion((version) => version + 1)}
         />
       )}
@@ -3592,6 +4045,9 @@ export default function App() {
           source={config?.source}
           onClose={() => setNotificationSettingsOpen(false)}
         />
+      )}
+      {exportSettingsOpen && (
+        <ExportSettingsDialog onClose={() => setExportSettingsOpen(false)} />
       )}
       {soundSettingsOpen && (
         <SoundSettingsDialog

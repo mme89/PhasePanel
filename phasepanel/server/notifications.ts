@@ -2,6 +2,7 @@ import type { Store } from './store.js';
 import nodemailer from 'nodemailer';
 import {
   isProviderConfigured,
+  validTeamsWebhookUrl,
   validTelegramBotToken,
   type NotificationProvider,
   type NotificationSettings,
@@ -55,6 +56,43 @@ export class DiscordRateLimitError extends Error {
   }
 }
 
+export function teamsAdaptiveCard(message: string) {
+  const lines = message
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const [heading, ...rest] = lines.length ? lines : ['PhasePanel notification'];
+  return {
+    type: 'message',
+    attachments: [
+      {
+        contentType: 'application/vnd.microsoft.card.adaptive',
+        contentUrl: null,
+        content: {
+          $schema: 'http://adaptivecards.io/schemas/adaptive-card.json',
+          type: 'AdaptiveCard',
+          version: '1.5',
+          body: [
+            {
+              type: 'TextBlock',
+              text: heading,
+              weight: 'Bolder',
+              size: 'Medium',
+              wrap: true,
+            },
+            ...rest.map((line) => ({
+              type: 'TextBlock',
+              text: line,
+              spacing: 'Small',
+              wrap: true,
+            })),
+          ],
+        },
+      },
+    ],
+  };
+}
+
 export const sendNotification: NotificationSender = async (
   provider,
   message,
@@ -98,6 +136,28 @@ export const sendNotification: NotificationSender = async (
     const result: unknown = await response.json();
     if (!result || typeof result !== 'object' || !('id' in result))
       throw new Error('Discord returned an invalid response');
+    return;
+  }
+  if (provider === 'teams') {
+    if (!validTeamsWebhookUrl(settings.teams.webhookUrl))
+      throw new Error('Invalid Microsoft Teams webhook URL');
+    const response = await fetch(settings.teams.webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(teamsAdaptiveCard(message)),
+      signal: AbortSignal.timeout(10_000),
+      redirect: 'error',
+    });
+    if (response.status === 429) {
+      const seconds = Number(response.headers.get('retry-after') || 30);
+      throw new DiscordRateLimitError(
+        Number.isFinite(seconds) && seconds > 0
+          ? Math.ceil(seconds * 1000)
+          : 30_000,
+      );
+    }
+    if (!response.ok)
+      throw new Error(`Microsoft Teams returned HTTP ${response.status}`);
     return;
   }
   const credentials =

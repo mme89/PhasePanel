@@ -14,8 +14,8 @@ PhasePanel is a local dashboard for live [Janitza](https://www.janitza.com/) mea
 
 ### Measurement tiles
 
-| Gauge | Bar | Value | Sparkline |
-| --- | --- | --- | --- |
+| Gauge                                                                                         | Bar                                                                                         | Value                                                                                               | Sparkline                                                                                            |
+| --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
 | <img src="screenshots/tile-gauge.png" alt="Current measurement shown as a gauge" width="180"> | <img src="screenshots/tile-bar.png" alt="Current measurement shown with a bar" width="180"> | <img src="screenshots/tile-value.png" alt="Current measurement shown as a large value" width="180"> | <img src="screenshots/tile-sparkline.png" alt="Current measurement with a recent trend" width="180"> |
 
 ### Graph and history
@@ -28,8 +28,9 @@ PhasePanel is a local dashboard for live [Janitza](https://www.janitza.com/) mea
 
 - Build dashboards with movable, resizable measurement tiles and groups, with Undo/Redo, `Shift+Click` multi-select alignment and grouping, tile duplication, bulk adding (including quick 3-phase `L1–L3` selection), group copying across devices, dashboard-wide display defaults, and live reading previews while editing.
 - Display readings as values, gauges, bars, status indicators, sparklines, and multi-series graphs; add text, date and time, consumption, total, and dashboard log tiles.
-- Configure value ranges and display alarms with selectable alarm sounds and notifications via Email (SMTP), Discord, Telegram, or Pushover.
+- Configure value ranges and display alarms with selectable alarm sounds and notifications via Email (SMTP), Discord, Microsoft Teams, Telegram, or Pushover.
 - Collect local value history and view or export reports as CSV and PDF. Direct Modbus/TCP connections can also show device and event history when supported and configured, and include built-in connection checks (ping, Modbus/TCP, and FTP).
+- Export live measurements to **Grafana** via an opt-in Prometheus `/metrics` endpoint (with optional Bearer token authentication) or an optional InfluxDB Line Protocol HTTP sink (`/api/v2/write`, compatible with InfluxDB v2/v3 and VictoriaMetrics) under **Settings → Data export**.
 - Rotate dashboards for a wall display and use fullscreen mode.
 - Export and import dashboard layouts as JSON files, and check for new releases under **Settings → Updates**.
 
@@ -58,11 +59,11 @@ To use another Modbus/TCP device or customize register mappings, open **Settings
 
 Download the archive for your platform from [GitHub Releases](https://github.com/mme89/PhasePanel/releases), then extract it:
 
-| Platform | Start PhasePanel |
-| --- | --- |
-| Windows x64 | Run `PhasePanel/PhasePanel.exe`. Use the notification area icon to reopen or quit it. |
-| macOS Apple Silicon or Intel | Open `PhasePanel.app`. Use the menu bar icon to reopen or quit it. |
-| Linux x64 | Run `PhasePanel/phasepanel`. Run `PhasePanel/phasepanel --stop` to stop the server. |
+| Platform                     | Start PhasePanel                                                                      |
+| ---------------------------- | ------------------------------------------------------------------------------------- |
+| Windows x64                  | Run `PhasePanel/PhasePanel.exe`. Use the notification area icon to reopen or quit it. |
+| macOS Apple Silicon or Intel | Open `PhasePanel.app`. Use the menu bar icon to reopen or quit it.                    |
+| Linux x64                    | Run `PhasePanel/phasepanel`. Run `PhasePanel/phasepanel --stop` to stop the server.   |
 
 On Windows, keep the entire extracted `PhasePanel` folder together—it bundles `node.exe` and the server's dependencies (`app/node_modules`) so you do not need to install Node.js yourself. Moving only `PhasePanel.exe` or deleting bundled files will prevent it from starting.
 
@@ -101,17 +102,24 @@ The local server connects to GridVis or the devices; source credentials are stor
 
 Dashboards, source settings, credentials, and collected history are saved in `dashboards.db` in your computer's default data directory:
 
-| Platform | Data directory |
-| --- | --- |
-| Windows | `%LOCALAPPDATA%\PhasePanel\` |
-| macOS | `~/Library/Application Support/PhasePanel/` |
-| Linux | `${XDG_DATA_HOME:-~/.local/share}/phasepanel/` |
+| Platform | Data directory                                 |
+| -------- | ---------------------------------------------- |
+| Windows  | `%LOCALAPPDATA%\PhasePanel\`                   |
+| macOS    | `~/Library/Application Support/PhasePanel/`    |
+| Linux    | `${XDG_DATA_HOME:-~/.local/share}/phasepanel/` |
 
 To choose another database folder, open **Settings** → **Data location**, select a folder, and save. Restart PhasePanel to use it. If you have existing dashboards or history to keep, quit PhasePanel first and move `dashboards.db` from the old folder to the new one before reopening. Logs and desktop settings stay in the default data directory.
 
 The desktop server listens on `127.0.0.1` and chooses an available port by default. To keep the same dashboard URL, open **Settings** → **Server address**, select **Fixed port**, enter a port from 1024 to 65535, and save. Restart PhasePanel to apply the change. If the chosen port is already in use, PhasePanel shows a startup error.
 
 Use **Export dashboards** and **Import dashboard** in the sidebar to move dashboard layouts. Source connections and collected history are separate from those layout files.
+
+### Grafana and external time-series export
+
+PhasePanel always keeps its built-in SQLite database for dashboards and local history. To use measurements in Grafana or another monitoring stack, open **Settings → Data export**:
+
+- **Prometheus (`/metrics`):** Enable the `/metrics` endpoint and optionally set a Bearer token, then add PhasePanel as a Prometheus / VictoriaMetrics / Grafana Alloy scrape target. Exposes fresh measurement values, freshness status, and confirmed dashboard alarm states.
+- **InfluxDB (Line Protocol):** Enable InfluxDB export and enter your server URL, bucket, optional organization, measurement name, and optional API token. Newly sampled measurements are pushed asynchronously to `/api/v2/write` with nanosecond precision (compatible with InfluxDB v2/v3 and VictoriaMetrics). Use **Test connection** to verify credentials before saving. Saved tokens remain on the server and are never returned to the browser.
 
 ## Build and contribute
 

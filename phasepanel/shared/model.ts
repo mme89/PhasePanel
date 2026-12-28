@@ -237,7 +237,10 @@ export const dateTimeTileSchema = z
     fontSize: z.number().int().min(10).max(96).default(32),
     backgroundColor: tileBackgroundColor,
     mode: z.enum(['datetime', 'date', 'time']).default('datetime'),
-    design: z.enum(['classic', 'flip']).optional(),
+    design: z
+      .enum(['classic', 'flip', 'station', 'digital', 'calendar'])
+      .optional(),
+    accentColor: tileBackgroundColor,
     hour12: z.boolean().default(false),
     showSeconds: z.boolean().default(true),
     timeZone: z

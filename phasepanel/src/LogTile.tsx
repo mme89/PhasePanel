@@ -6,7 +6,7 @@ import {
   type DashboardGroup,
 } from '../shared/model';
 import type { LogEntry } from '../shared/dashboardLog';
-import { Modal } from './Modal';
+import { Modal, useTilePreview } from './Modal';
 import { TileBackgroundColor } from './TileBackgroundColor';
 
 export function LogTileEditor({
@@ -44,6 +44,7 @@ export function LogTileEditor({
     w: initial?.w ?? 6,
     h: initial?.h ?? 4,
   });
+  useTilePreview(parsed.success ? parsed.data : undefined);
   return (
     <Modal onClose={onClose} labelledBy="log-tile-title">
       <section className="modal">
@@ -139,18 +140,10 @@ export function LogTileView({
   widget,
   events,
   editing,
-  onEdit,
-  onDuplicate,
-  canDuplicate = true,
-  onRemove,
 }: {
   widget: LogTile;
   events: LogEntry[];
   editing: boolean;
-  onEdit: () => void;
-  onDuplicate?: () => void;
-  canDuplicate?: boolean;
-  onRemove: () => void;
 }) {
   return (
     <article
@@ -192,25 +185,6 @@ export function LogTileView({
           <p className="muted">No events yet.</p>
         )}
       </div>
-      {editing && (
-        <div className="tile-controls">
-          <button aria-label={`Edit ${widget.label}`} onClick={onEdit}>
-            Configure
-          </button>
-          {onDuplicate && (
-            <button
-              aria-label={`Duplicate ${widget.label}`}
-              disabled={!canDuplicate}
-              onClick={onDuplicate}
-            >
-              Duplicate
-            </button>
-          )}
-          <button aria-label={`Remove ${widget.label}`} onClick={onRemove}>
-            Remove
-          </button>
-        </div>
-      )}
     </article>
   );
 }

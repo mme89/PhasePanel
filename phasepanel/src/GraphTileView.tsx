@@ -12,10 +12,6 @@ export function GraphTileView({
   staleMs,
   now,
   editing,
-  onEdit,
-  onDuplicate,
-  canDuplicate = true,
-  onRemove,
 }: {
   widget: GraphTile;
   history: GraphHistory;
@@ -24,10 +20,6 @@ export function GraphTileView({
   staleMs: number;
   now: number;
   editing: boolean;
-  onEdit: () => void;
-  onDuplicate?: () => void;
-  canDuplicate?: boolean;
-  onRemove: () => void;
 }) {
   const [controlsTarget, setControlsTarget] = useState<HTMLElement | null>(
     null,
@@ -96,25 +88,6 @@ export function GraphTileView({
           controlsTarget={controlsTarget}
         />
       </div>
-      {editing && (
-        <div className="tile-controls">
-          <button aria-label={`Edit ${widget.label}`} onClick={onEdit}>
-            Configure
-          </button>
-          {onDuplicate && (
-            <button
-              aria-label={`Duplicate ${widget.label}`}
-              disabled={!canDuplicate}
-              onClick={onDuplicate}
-            >
-              Duplicate
-            </button>
-          )}
-          <button aria-label={`Remove ${widget.label}`} onClick={onRemove}>
-            Remove
-          </button>
-        </div>
-      )}
     </article>
   );
 }

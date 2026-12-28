@@ -5,8 +5,17 @@ import {
   type DateTimeTile,
   type DashboardGroup,
 } from '../shared/model';
-import { Modal } from './Modal';
+import { Modal, useTilePreview } from './Modal';
 import { TileBackgroundColor } from './TileBackgroundColor';
+import {
+  CalendarPage,
+  clockDesigns,
+  defaultAccent,
+  designFits,
+  DigitalClock,
+  StationClock,
+  type ClockDesign,
+} from './clockDesigns';
 
 const timeZoneOptions = [
   { value: '', label: 'Browser local time' },
@@ -78,7 +87,10 @@ export function dateTimeContent(tile: DateTimeTile, now: number) {
   const date = formatters.date.format(now);
   const weekday = formatters.weekday.format(now);
   const time = formatters.time.formatToParts(now);
-  const flip = tile.design === 'flip' && tile.mode !== 'date';
+  const chosen = tile.design ?? 'classic';
+  const design = designFits(chosen, tile.mode) ? chosen : 'classic';
+  const flip = design === 'flip';
+  const accent = tile.accentColor ?? defaultAccent(design) ?? '';
   const timeText = time.map((part) => part.value).join('');
   const timeGroups = [
     time.find((part) => part.type === 'hour')?.value ?? '',
@@ -88,12 +100,42 @@ export function dateTimeContent(tile: DateTimeTile, now: number) {
       : []),
   ];
   const period = time.find((part) => part.type === 'dayPeriod')?.value;
+  const dateParts = formatters.date.formatToParts(now);
+  const datePart = (type: Intl.DateTimeFormatPartTypes) =>
+    dateParts.find((part) => part.type === type)?.value ?? '';
   return (
     <div
-      className={`clock-face clock-face--${tile.mode} ${flip ? 'clock-face--flip' : ''} ${tile.showSeconds ? '' : 'clock-face--no-seconds'}`}
+      className={`clock-face clock-face--${tile.mode} ${design === 'classic' ? '' : `clock-face--${design}`} ${tile.showSeconds ? '' : 'clock-face--no-seconds'}`}
     >
+      {design === 'calendar' && (
+        <CalendarPage
+          now={now}
+          day={datePart('day')}
+          month={datePart('month')}
+          year={datePart('year')}
+          weekday={weekday}
+          accent={accent}
+        />
+      )}
       {tile.mode !== 'date' &&
-        (flip ? (
+        (design === 'station' ? (
+          <StationClock
+            now={now}
+            hour={Number(timeGroups[0])}
+            minute={Number(timeGroups[1])}
+            second={tile.showSeconds ? Number(timeGroups[2]) : undefined}
+            label={timeText}
+            accent={accent}
+          />
+        ) : design === 'digital' ? (
+          <DigitalClock
+            now={now}
+            groups={timeGroups}
+            period={period}
+            label={timeText}
+            accent={accent}
+          />
+        ) : flip ? (
           <time
             className="clock-time clock-flip-time"
             dateTime={new Date(now).toISOString()}
@@ -145,7 +187,7 @@ export function dateTimeContent(tile: DateTimeTile, now: number) {
           </time>
         ))}
       <div className="clock-details">
-        {tile.mode !== 'time' && (
+        {tile.mode !== 'time' && design !== 'calendar' && (
           <>
             <div className="clock-weekday">{weekday}</div>
             <div className="clock-date">{date}</div>
@@ -176,7 +218,10 @@ export function DateTimeTileEditor({
   const [id] = useState(initial?.id ?? newId());
   const [label, setLabel] = useState(initial?.label ?? 'Date & time');
   const [mode, setMode] = useState(initial?.mode ?? 'datetime');
-  const [design, setDesign] = useState(initial?.design ?? 'classic');
+  const [design, setDesign] = useState<ClockDesign>(
+    initial?.design ?? 'classic',
+  );
+  const [accentColor, setAccentColor] = useState(initial?.accentColor);
   const [fontSize, setFontSize] = useState(String(initial?.fontSize ?? 32));
   const [hour12, setHour12] = useState(initial?.hour12 ?? false);
   const [showSeconds, setShowSeconds] = useState(initial?.showSeconds ?? true);
@@ -205,6 +250,7 @@ export function DateTimeTileEditor({
     label,
     mode,
     design,
+    accentColor,
     fontSize: Number(fontSize),
     hour12,
     showSeconds,
@@ -216,6 +262,7 @@ export function DateTimeTileEditor({
     w: initial?.w ?? 3,
     h: initial?.h ?? 3,
   });
+  useTilePreview(parsed.success ? parsed.data : undefined);
   return (
     <Modal onClose={onClose} labelledBy="datetime-title">
       <section className="modal">
@@ -261,16 +308,43 @@ export function DateTimeTileEditor({
             Clock design
             <select
               value={design}
-              onChange={(e) =>
-                setDesign(e.target.value as NonNullable<DateTimeTile['design']>)
-              }
+              onChange={(e) => setDesign(e.target.value as ClockDesign)}
             >
-              <option value="classic">Classic (current)</option>
-              <option value="flip">Flip clock</option>
+              {clockDesigns.map((item) => (
+                <option
+                  key={item.value}
+                  value={item.value}
+                  disabled={!designFits(item.value, mode)}
+                >
+                  {item.label}
+                </option>
+              ))}
             </select>
           </label>
-          {mode === 'date' && (
-            <p className="muted">Clock designs apply when time is shown.</p>
+          {!designFits(design, mode) && (
+            <p className="muted">
+              This design needs the {mode === 'date' ? 'time' : 'date'}. The
+              classic design is used while only the {mode} is shown.
+            </p>
+          )}
+          {defaultAccent(design) && designFits(design, mode) && (
+            <div className="editor-color-control">
+              <label>
+                Accent color
+                <input
+                  type="color"
+                  value={accentColor ?? defaultAccent(design)}
+                  onChange={(e) => setAccentColor(e.target.value)}
+                />
+              </label>
+              <button
+                type="button"
+                disabled={!accentColor}
+                onClick={() => setAccentColor(undefined)}
+              >
+                Reset accent
+              </button>
+            </div>
           )}
           <label>
             Text size (px)

@@ -25,10 +25,12 @@ function formatBytes(bytes: number) {
 export function CollectorSettingsDialog({
   source,
   onClose,
+  onSaved,
   onDeleted,
 }: {
   source: 'mock' | 'gridvis' | 'modbus' | undefined;
   onClose: () => void;
+  onSaved?: () => void;
   onDeleted: () => void;
 }) {
   const [current, setCurrent] = useState<CollectorSettingsResponse>();
@@ -75,6 +77,7 @@ export function CollectorSettingsDialog({
           ...current.settings,
         }),
       });
+      onSaved?.();
       onClose();
     } catch (failure) {
       setError(message(failure));

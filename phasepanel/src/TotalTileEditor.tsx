@@ -13,7 +13,7 @@ import {
 } from '../shared/model';
 import { measurementSources } from '../shared/totals';
 import { api, message } from './api';
-import { Modal } from './Modal';
+import { Modal, useTilePreview } from './Modal';
 import { TileBackgroundColor } from './TileBackgroundColor';
 
 export function TotalTileEditor({
@@ -173,6 +173,7 @@ export function TotalTileEditor({
     w: initial?.w ?? 4,
     h: initial?.h ?? 3,
   });
+  useTilePreview(parsed.success ? parsed.data : undefined);
   return (
     <Modal onClose={onClose} labelledBy="total-tile-title">
       <section className="modal">

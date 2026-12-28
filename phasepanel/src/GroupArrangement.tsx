@@ -8,12 +8,26 @@ import {
 } from 'react';
 import type { DashboardGroup, DashboardTile } from '../shared/model';
 import { snapCoordinate } from './canvasGrid';
+import {
+  AlignmentGuideLines,
+  canvasNeighbours,
+  GUIDE_DISTANCE,
+} from './AlignmentGuideLines';
+import {
+  alignmentGuides,
+  snapToNeighbours,
+  type Box,
+  type Guide,
+} from './alignmentGuides';
 export type GroupSection = {
   group: DashboardGroup | undefined;
   widgets: DashboardTile[];
 };
 type Placement = { x: number; y: number; scale: number };
 type Change = Placement & { i: string };
+
+// On-screen height of the move and resize controls at every zoom and scale.
+const HANDLE_SIZE = 24;
 
 function GroupFrame({
   section,
@@ -55,6 +69,10 @@ function GroupFrame({
     | undefined
   >(undefined);
   const [interacting, setInteracting] = useState(false);
+  const neighbours = useRef<Box[]>([]);
+  const [guides, setGuides] = useState<Guide[]>([]);
+  const canvasNode = () =>
+    content.current?.closest<HTMLElement>('.fixed-canvas');
   useLayoutEffect(() => {
     const observer = new ResizeObserver(() =>
       setNaturalHeight(content.current!.offsetHeight),
@@ -93,6 +111,10 @@ function GroupFrame({
     x: Math.max(0, Math.min(raw.x, designWidth - contentWidth * scale)),
   };
   const frameWidth = contentWidth * scale * unit;
+  // The controls sit on the group's top edge and may rise above the frame when
+  // zoomed out, but never beyond the canvas edge, which would hide them.
+  const handleSize = HANDLE_SIZE / canvasScale;
+  const handleTop = Math.max(28 * unit - handleSize, -placement.y * unit);
   const frameHeight = (naturalHeight * scale + 28) * unit;
   useLayoutEffect(() => {
     onExtent(group.id, placement.y + naturalHeight * scale + 28);
@@ -112,12 +134,33 @@ function GroupFrame({
       resize,
     };
     setInteracting(true);
+    const canvas = canvasNode();
+    neighbours.current =
+      canvas && !resize
+        ? canvasNeighbours(canvas, canvasScale, { group: group.id })
+        : [];
   }
   function move(e: PointerEvent) {
     if (!drag.current) return;
     const { initial, clientX, clientY, resize } = drag.current;
-    const dx = (e.clientX - clientX) / (canvasScale * unit);
-    const dy = (e.clientY - clientY) / (canvasScale * unit);
+    let dx = (e.clientX - clientX) / (canvasScale * unit);
+    let dy = (e.clientY - clientY) / (canvasScale * unit);
+    // The visible group starts below the strip reserved for its handles.
+    const visibleBox = (x: number, y: number) => ({
+      x: x * unit,
+      y: (y + 28) * unit,
+      w: contentWidth * initial.scale * unit,
+      h: naturalHeight * initial.scale * unit,
+    });
+    if (!resize && !snapToGrid && neighbours.current.length) {
+      const snapped = snapToNeighbours(
+        visibleBox(initial.x + dx, initial.y + dy),
+        neighbours.current,
+        GUIDE_DISTANCE / canvasScale,
+      );
+      dx = snapped.x / unit - initial.x;
+      dy = snapped.y / unit - 28 - initial.y;
+    }
     if (resize) {
       const w = contentWidth * initial.scale,
         h = naturalHeight * initial.scale;
@@ -156,49 +199,49 @@ function GroupFrame({
         },
       ]);
     } else {
-      onChange([
-        {
-          i: group.id,
-          ...initial,
-          x: snapToGrid
-            ? snapCoordinate(
-                (initial.x + dx) * unit,
-                0,
-                (designWidth - contentWidth * initial.scale) * unit,
-              ) / unit
-            : Math.max(
-                0,
-                Math.min(
-                  designWidth - contentWidth * initial.scale,
-                  initial.x + dx,
-                ),
+      const moved = {
+        i: group.id,
+        ...initial,
+        x: snapToGrid
+          ? snapCoordinate(
+              (initial.x + dx) * unit,
+              0,
+              (designWidth - contentWidth * initial.scale) * unit,
+            ) / unit
+          : Math.max(
+              0,
+              Math.min(
+                designWidth - contentWidth * initial.scale,
+                initial.x + dx,
               ),
-          y: snapToGrid
-            ? snapCoordinate(
-                (initial.y + dy) * unit,
+            ),
+        y: snapToGrid
+          ? snapCoordinate(
+              (initial.y + dy) * unit,
+              0,
+              Math.max(
                 0,
-                Math.max(
-                  0,
-                  (canvasHeight ?? 1000000) -
-                    naturalHeight * initial.scale -
-                    28,
-                ) * unit,
-              ) / unit
-            : Math.max(
-                0,
-                Math.min(
-                  (canvasHeight ?? 1000000) -
-                    naturalHeight * initial.scale -
-                    28,
-                  initial.y + dy,
-                ),
+                (canvasHeight ?? 1000000) - naturalHeight * initial.scale - 28,
+              ) * unit,
+            ) / unit
+          : Math.max(
+              0,
+              Math.min(
+                (canvasHeight ?? 1000000) - naturalHeight * initial.scale - 28,
+                initial.y + dy,
               ),
-        },
-      ]);
+            ),
+      };
+      setGuides(
+        alignmentGuides(visibleBox(moved.x, moved.y), neighbours.current),
+      );
+      onChange([moved]);
     }
   }
   function stop() {
     drag.current = undefined;
+    neighbours.current = [];
+    setGuides([]);
     setInteracting(false);
   }
   return (
@@ -213,23 +256,29 @@ function GroupFrame({
           width: frameWidth,
           height: frameHeight,
           '--group-bar-height': `${28 * unit}px`,
+          '--group-handle-size': `${handleSize}px`,
+          '--group-handle-top': `${handleTop}px`,
           '--group-content-width': `${frameWidth}px`,
           '--group-content-height': `${naturalHeight * scale * unit}px`,
         } as CSSProperties
       }
     >
+      <AlignmentGuideLines
+        guides={guides}
+        canvas={canvasNode()}
+        scale={canvasScale}
+      />
+      {/* Reserved in every mode so that saved positions look the same. */}
+      <div style={{ height: 28 * unit }} />
       <div
         className="group-position-handle"
+        data-group-id={group.id}
         role={arranging ? 'button' : undefined}
         tabIndex={arranging ? 0 : undefined}
         aria-label={
           arranging ? `Move ${group.title} with arrow keys` : undefined
         }
-        style={{
-          height: 28 * unit,
-          fontSize: 12 * unit,
-          visibility: arranging ? 'visible' : 'hidden',
-        }}
+        style={{ visibility: arranging ? 'visible' : 'hidden' }}
         onPointerDown={(e) => start(e, false)}
         onPointerMove={move}
         onPointerUp={stop}
@@ -256,7 +305,7 @@ function GroupFrame({
           onChange([{ i: group.id, ...placement, x: nextX, y: nextY }]);
         }}
       >
-        ⠿ Move {group.title}
+        ⠿ {group.title}
       </div>
       <div
         className="group-viewport"

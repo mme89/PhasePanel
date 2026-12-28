@@ -2,7 +2,7 @@ import { newId } from '../shared/id.js';
 import { useEffect, useState } from 'react';
 import { api, message } from './api';
 import { defaultsForMeasurement } from '../shared/range';
-import { Modal } from './Modal';
+import { Modal, useTilePreview } from './Modal';
 import { TileBackgroundColor } from './TileBackgroundColor';
 import type {
   DashboardGroup,
@@ -172,6 +172,87 @@ export function WidgetEditor({
     selected?.unit ?? initial?.unit ?? '',
   );
   const inheriting = Boolean(dashboardDefaults) && useDefaults;
+  const complete =
+    (inheriting || !rangeEnabled || rangeValid) &&
+    (inheriting || (display !== 'gauge' && display !== 'bar') || scaleValid);
+  const widgetFrom = (source: {
+    label?: string;
+    unit: string;
+    title: string;
+    deviceName: string;
+  }): Widget => ({
+    id: initial?.id ?? newId(),
+    binding: { project, deviceId: device, measurement, channel },
+    ...(groupId ? { groupId } : {}),
+    label: label.trim() || source.title,
+    deviceName: source.deviceName,
+    unit: source.unit,
+    measurementLabel: source.label,
+    decimals,
+    display,
+    ...(display === 'graph' ? { graphMinutes } : {}),
+    normalColor: color,
+    backgroundColor,
+    ...(initial?.useDashboardDefaults !== undefined || dashboardDefaults
+      ? { useDashboardDefaults: useDefaults }
+      : {}),
+    ...(display === 'gauge' || display === 'bar'
+      ? {
+          scale:
+            inheriting && !scaleValid
+              ? dashboardDefaults!.scale
+              : { min: Number(scaleMin), max: Number(scaleMax) },
+        }
+      : {}),
+    ...(rangeEnabled && rangeValid
+      ? {
+          range: {
+            min: Number(minimum),
+            max: Number(maximum),
+            color,
+          },
+        }
+      : {}),
+    x: initial?.x ?? 0,
+    y: initial?.y ?? 0,
+    w: initial?.w ?? 4,
+    h: initial?.h ?? 3,
+  });
+  const defaultTitle =
+    selected && `${selected.label} · ${selected.channelLabel}`;
+  const candidate =
+    complete && selected
+      ? widgetFrom({
+          label: selected.label,
+          unit: selected.unit,
+          title: defaultTitle!,
+          deviceName:
+            devices.find((d) => d.id === device)?.name ??
+            (device === initial?.binding.deviceId
+              ? initial.deviceName
+              : device),
+        })
+      : undefined;
+  // The stored tile already describes its measurement, so previews need not
+  // wait for the list of measurements to load.
+  const unchangedSource =
+    initial &&
+    project === initial.binding.project &&
+    device === initial.binding.deviceId &&
+    measurement === initial.binding.measurement &&
+    channel === initial.binding.channel;
+  useTilePreview(
+    !complete
+      ? undefined
+      : unchangedSource
+        ? widgetFrom({
+            label: initial.measurementLabel,
+            unit: initial.unit,
+            title: defaultTitle ?? initial.label,
+            deviceName: initial.deviceName,
+          })
+        : candidate,
+  );
   return (
     <Modal onClose={onClose} labelledBy="tile-dialog-title">
       <section className="modal content-editor-modal">
@@ -197,58 +278,7 @@ export function WidgetEditor({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            if (
-              !selected ||
-              (!inheriting && rangeEnabled && !rangeValid) ||
-              (!inheriting &&
-                (display === 'gauge' || display === 'bar') &&
-                !scaleValid)
-            )
-              return;
-            onSave({
-              id: initial?.id ?? newId(),
-              binding: { project, deviceId: device, measurement, channel },
-              ...(groupId ? { groupId } : {}),
-              label:
-                label.trim() || `${selected.label} · ${selected.channelLabel}`,
-              deviceName:
-                devices.find((d) => d.id === device)?.name ??
-                (device === initial?.binding.deviceId
-                  ? initial.deviceName
-                  : device),
-              unit: selected.unit,
-              measurementLabel: selected.label,
-              decimals,
-              display,
-              ...(display === 'graph' ? { graphMinutes } : {}),
-              normalColor: color,
-              backgroundColor,
-              ...(initial?.useDashboardDefaults !== undefined ||
-              dashboardDefaults
-                ? { useDashboardDefaults: useDefaults }
-                : {}),
-              ...(display === 'gauge' || display === 'bar'
-                ? {
-                    scale:
-                      inheriting && !scaleValid
-                        ? dashboardDefaults!.scale
-                        : { min: Number(scaleMin), max: Number(scaleMax) },
-                  }
-                : {}),
-              ...(rangeEnabled && rangeValid
-                ? {
-                    range: {
-                      min: Number(minimum),
-                      max: Number(maximum),
-                      color,
-                    },
-                  }
-                : {}),
-              x: initial?.x ?? 0,
-              y: initial?.y ?? 0,
-              w: initial?.w ?? 4,
-              h: initial?.h ?? 3,
-            });
+            if (candidate) onSave(candidate);
           }}
         >
           <div className="editor-content">

@@ -31,6 +31,10 @@ import {
   parseStoredCollectorSettings,
   type CollectorSettings,
 } from './collectorSettings.js';
+import {
+  defaultExportSettings,
+  type ExportSettings,
+} from './exportSettings.js';
 
 export class Store {
   private db: DatabaseSync;
@@ -133,6 +137,9 @@ export class Store {
         state TEXT NOT NULL,
         candidate TEXT NOT NULL,
         candidate_count INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS export_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, config TEXT NOT NULL
       );`);
     // Rules from older versions are no longer active; do not retry their alerts.
     this.db
@@ -359,6 +366,54 @@ export class Store {
         .run(JSON.stringify(settings), revision).changes,
     );
   }
+  getExportSettings(): { revision: number; settings: ExportSettings } {
+    const row = this.db
+      .prepare('SELECT revision, config FROM export_settings WHERE id=1')
+      .get();
+    if (!row) {
+      return {
+        revision: 1,
+        settings: {
+          prometheus: { ...defaultExportSettings.prometheus },
+          influxdb: { ...defaultExportSettings.influxdb },
+        },
+      };
+    }
+    const stored = JSON.parse(String(row.config)) as Partial<ExportSettings>;
+    return {
+      revision: Number(row.revision),
+      settings: {
+        prometheus: {
+          ...defaultExportSettings.prometheus,
+          ...stored.prometheus,
+        },
+        influxdb: {
+          ...defaultExportSettings.influxdb,
+          ...stored.influxdb,
+        },
+      },
+    };
+  }
+  updateExportSettings(revision: number, settings: ExportSettings): boolean {
+    this.db.exec('BEGIN');
+    try {
+      this.db
+        .prepare('INSERT OR IGNORE INTO export_settings VALUES (1, 1, ?)')
+        .run(JSON.stringify(defaultExportSettings));
+      const updated = Boolean(
+        this.db
+          .prepare(
+            'UPDATE export_settings SET revision=revision+1, config=? WHERE id=1 AND revision=?',
+          )
+          .run(JSON.stringify(settings), revision).changes,
+      );
+      this.db.exec('COMMIT');
+      return updated;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
   getNotificationSettings(): {
     revision: number;
     settings: NotificationSettings;
@@ -411,10 +466,12 @@ export class Store {
             !previous.pushover.enabled &&
             !previous.email.enabled &&
             !previous.discord.enabled &&
+            !previous.teams.enabled &&
             (settings.telegram.enabled ||
               settings.pushover.enabled ||
               settings.email.enabled ||
-              settings.discord.enabled))
+              settings.discord.enabled ||
+              settings.teams.enabled))
         )
           this.db.prepare('DELETE FROM notification_dashboard_state').run();
         if (
@@ -458,6 +515,7 @@ export class Store {
           'pushover',
           'email',
           'discord',
+          'teams',
         ] as const) {
           if (!settings[provider].enabled)
             this.db
@@ -534,7 +592,8 @@ export class Store {
       (!settings.telegram.enabled &&
         !settings.pushover.enabled &&
         !settings.email.enabled &&
-        !settings.discord.enabled)
+        !settings.discord.enabled &&
+        !settings.teams.enabled)
     )
       return;
     const selectedDashboardIds = new Set(settings.dashboardIds ?? []);
@@ -640,6 +699,8 @@ export class Store {
                   enqueue.run(key, 'email', message, sampledAt);
                 if (settings.discord.enabled)
                   enqueue.run(key, 'discord', message, sampledAt);
+                if (settings.teams.enabled)
+                  enqueue.run(key, 'teams', message, sampledAt);
               }
             }
           }
@@ -932,6 +993,8 @@ export class Store {
           enqueue.run(key, 'email', message, Date.now());
         if (settings.discord.enabled)
           enqueue.run(key, 'discord', message, Date.now());
+        if (settings.teams.enabled)
+          enqueue.run(key, 'teams', message, Date.now());
       }
       this.db.exec('COMMIT');
     } catch (error) {

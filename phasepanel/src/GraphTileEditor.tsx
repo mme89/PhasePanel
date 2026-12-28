@@ -11,7 +11,7 @@ import {
   type TotalSource,
 } from '../shared/model';
 import { api, message } from './api';
-import { Modal } from './Modal';
+import { Modal, useTilePreview } from './Modal';
 import { TileBackgroundColor } from './TileBackgroundColor';
 import { graphPhaseGroup } from './graphPhaseGroup';
 
@@ -315,6 +315,7 @@ export function GraphTileEditor({
     w: initial?.w ?? 5,
     h: initial?.h ?? 4,
   });
+  useTilePreview(parsed.success ? parsed.data : undefined);
   return (
     <Modal onClose={onClose} labelledBy="graph-tile-title">
       <section className="modal content-editor-modal graph-editor-modal">

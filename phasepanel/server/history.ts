@@ -36,6 +36,7 @@ export class HistorySampler {
   private pending?: Promise<void>;
   private stopped = false;
   private latestRevision?: number;
+  private latestBindings: Binding[] = [];
   private latestReadings = new Map<string, Reading>();
   private lastSampledAt?: number;
   private lastPrunedAt = Number.NEGATIVE_INFINITY;
@@ -59,6 +60,12 @@ export class HistorySampler {
     private onError: () => void = () => {},
     private configuredBindings: () => Binding[] = () => [],
     private staleMs: () => number = () => 60_000,
+    private onSampled: (sample: {
+      bindings: Binding[];
+      readings: Reading[];
+      sampledAt: number;
+      dashboards: Dashboard[];
+    }) => void = () => {},
   ) {}
 
   start() {
@@ -130,6 +137,50 @@ export class HistorySampler {
             retrievedAt: new Date(now).toISOString(),
             status: 'error',
             message: 'Measurement has not been sampled yet.',
+          };
+        const timestamp = Date.parse(reading.sourceTime ?? reading.retrievedAt);
+        return reading.status === 'ok' &&
+          Number.isFinite(timestamp) &&
+          now - timestamp > staleMs
+          ? { ...reading, status: 'stale' }
+          : reading;
+      }),
+    };
+  }
+
+  async latestExportSnapshot() {
+    const dashboards = this.store.list();
+    const expected = [
+      ...readingBindings(dashboards.flatMap((d) => d.widgets)),
+      ...this.configuredBindings(),
+    ];
+    if (
+      this.lastSampledAt === undefined ||
+      this.latestRevision !== this.sourceRevision() ||
+      expected.some((binding) => !this.latestReadings.has(bindingKey(binding)))
+    )
+      await this.sampleOnce();
+    const now = this.now();
+    const staleMs = this.staleMs();
+    const revision = this.sourceRevision();
+    const bindings =
+      this.latestRevision === revision ? [...this.latestBindings] : [];
+    return {
+      sampledAt:
+        this.latestRevision === revision ? (this.lastSampledAt ?? null) : null,
+      bindings,
+      readings: bindings.map((binding): Reading => {
+        const key = bindingKey(binding);
+        const reading = this.latestReadings.get(key);
+        if (!reading)
+          return {
+            key,
+            value: null,
+            unit: '',
+            sourceTimestampNs: null,
+            sourceTime: null,
+            retrievedAt: new Date(now).toISOString(),
+            status: 'unavailable',
           };
         const timestamp = Date.parse(reading.sourceTime ?? reading.retrievedAt);
         return reading.status === 'ok' &&
@@ -219,6 +270,7 @@ export class HistorySampler {
         this.staleMs(),
       );
       this.pruneIfDue(sampledAt);
+      this.latestBindings = [];
       this.latestReadings.clear();
       this.latestRevision = revision;
       this.lastSampledAt = sampledAt;
@@ -275,25 +327,32 @@ export class HistorySampler {
     this.updateAlarmStates(dashboards, readings, sampledAt, revision);
     this.pruneIfDue(sampledAt);
     const byKey = new Map(readings.map((reading) => [reading.key, reading]));
-    this.latestRevision = revision;
-    this.latestReadings = new Map(
-      bindings.map((binding) => {
-        const key = bindingKey(binding);
-        return [
+    const resolvedReadings = bindings.map((binding): Reading => {
+      const key = bindingKey(binding);
+      return (
+        byKey.get(key) ?? {
           key,
-          byKey.get(key) ?? {
-            key,
-            value: null,
-            unit: '',
-            sourceTimestampNs: null,
-            sourceTime: null,
-            retrievedAt: new Date(sampledAt).toISOString(),
-            status: 'unavailable' as const,
-          },
-        ];
-      }),
+          value: null,
+          unit: '',
+          sourceTimestampNs: null,
+          sourceTime: null,
+          retrievedAt: new Date(sampledAt).toISOString(),
+          status: 'unavailable',
+        }
+      );
+    });
+    this.latestRevision = revision;
+    this.latestBindings = [...bindings];
+    this.latestReadings = new Map(
+      resolvedReadings.map((reading) => [reading.key, reading]),
     );
     this.lastSampledAt = sampledAt;
+    this.onSampled({
+      bindings,
+      readings: resolvedReadings,
+      sampledAt,
+      dashboards,
+    });
   }
 
   async stop() {

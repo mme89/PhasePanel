@@ -24,7 +24,9 @@ import {
   bindingSchema,
   dashboardInput,
   isConsumptionTile,
+  isMeasurementTile,
   projectName,
+  type Dashboard,
 } from '../shared/model.js';
 import type { Config } from './config.js';
 import { Store } from './store.js';
@@ -52,6 +54,18 @@ import {
   notificationSettingsInput,
   publicNotificationSettings,
 } from './notificationSettings.js';
+import {
+  exportSettingsInput,
+  influxTestInput,
+  normalizeInfluxUrl,
+  publicExportSettings,
+} from './exportSettings.js';
+import {
+  formatPrometheusMetrics,
+  verifyBearerToken,
+  type ExportedMeasurement,
+} from './prometheus.js';
+import { InfluxExporter, testInfluxConnection } from './influxdb.js';
 import { fetchDeviceEvents } from './deviceEvents.js';
 import {
   downloadDeviceRecordingBatch,
@@ -92,6 +106,7 @@ export async function buildApp(
     recordingBatchDownloader?: typeof downloadDeviceRecordingBatch;
     notificationSender?: NotificationSender;
     updateFetcher?: typeof fetch;
+    exportFetcher?: typeof fetch;
     connectionChecks?: {
       ping: typeof pingHost;
       modbus: typeof checkModbusTcp;
@@ -192,6 +207,64 @@ export async function buildApp(
       inFlightReadings.delete(key);
     }
   }
+  function enrichExportMeasurements(
+    bindings: Binding[],
+    readings: Reading[],
+    dashboards: Dashboard[],
+    sourceSettings: SourceSettings,
+  ): ExportedMeasurement[] {
+    const deviceNames = new Map<string, string>();
+    const bindingUnits = new Map<string, string>();
+    for (const dashboard of dashboards) {
+      for (const widget of dashboard.widgets) {
+        if (isMeasurementTile(widget)) {
+          const dKey = JSON.stringify([
+            widget.binding.project,
+            widget.binding.deviceId,
+          ]);
+          if (widget.deviceName && !deviceNames.has(dKey))
+            deviceNames.set(dKey, widget.deviceName);
+          const bKey = bindingKey(widget.binding);
+          if (widget.unit && !bindingUnits.has(bKey))
+            bindingUnits.set(bKey, widget.unit);
+        }
+      }
+    }
+    if (sourceSettings.source === 'modbus') {
+      for (const device of sourceSettings.modbus.devices) {
+        deviceNames.set(
+          JSON.stringify([device.project, device.id]),
+          device.name,
+        );
+      }
+    }
+    const byKey = new Map(readings.map((reading) => [reading.key, reading]));
+    return bindings.map((binding) => {
+      const key = bindingKey(binding);
+      const dKey = JSON.stringify([binding.project, binding.deviceId]);
+      const reading = byKey.get(key) ?? {
+        key,
+        value: null,
+        unit: '',
+        sourceTimestampNs: null,
+        sourceTime: null,
+        retrievedAt: new Date().toISOString(),
+        status: 'unavailable' as const,
+      };
+      return {
+        binding,
+        deviceName: deviceNames.get(dKey) ?? binding.deviceId,
+        unit: reading.unit || bindingUnits.get(key) || '',
+        reading,
+      };
+    });
+  }
+  const influxExporter = new InfluxExporter(
+    store.getExportSettings().settings.influxdb,
+    options.exportFetcher,
+    Date.now,
+    () => app.log.error('InfluxDB export failed'),
+  );
   const historySampler = new HistorySampler(
     store,
     acquireReadings,
@@ -204,6 +277,15 @@ export async function buildApp(
         (value) => value.binding,
       ),
     () => currentSource().settings.staleMs,
+    ({ bindings, readings, sampledAt, dashboards }) => {
+      const items = enrichExportMeasurements(
+        bindings,
+        readings,
+        dashboards,
+        currentSource().settings,
+      );
+      influxExporter.enqueue(items, sampledAt);
+    },
   );
   const eventCollector = new EventCollector(
     store,
@@ -227,6 +309,7 @@ export async function buildApp(
   app.addHook('onClose', async () => {
     await recordingSyncJobs?.stop();
     await historySampler.stop();
+    await influxExporter.stop();
     await eventCollector.stop();
     await notificationDispatcher.stop();
     store.close();
@@ -307,6 +390,48 @@ export async function buildApp(
     }
   });
   app.get('/api/health', async () => ({ status: 'ok' }));
+  app.get('/metrics', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const { settings } = store.getExportSettings();
+    if (!settings.prometheus.enabled)
+      return reply
+        .code(404)
+        .send({ message: 'Prometheus metrics export is disabled.' });
+    if (
+      !verifyBearerToken(
+        request.headers.authorization,
+        settings.prometheus.bearerToken,
+      )
+    ) {
+      reply.header('WWW-Authenticate', 'Bearer');
+      return reply.code(401).send({ message: 'Bearer token required.' });
+    }
+    const [snapshot, alarmStatus] = await Promise.all([
+      historySampler.latestExportSnapshot(),
+      historySampler.currentAlarmStatus(),
+    ]);
+    const dashboards = store.list();
+    const dashboardNames = new Map(dashboards.map((d) => [d.id, d.name]));
+    const sourceSettings = currentSource().settings;
+    const measurements = enrichExportMeasurements(
+      snapshot.bindings,
+      snapshot.readings,
+      dashboards,
+      sourceSettings,
+    );
+    const body = formatPrometheusMetrics({
+      version: appVersion,
+      source: sourceSettings.source,
+      lastSampledAtMs: snapshot.sampledAt,
+      measurements,
+      alarms: alarmStatus.dashboards.map((entry) => ({
+        id: entry.id,
+        name: dashboardNames.get(entry.id) ?? entry.id,
+        active: entry.active,
+      })),
+    });
+    return reply.type('text/plain; version=0.0.4; charset=utf-8').send(body);
+  });
   app.get('/api/config', async () => ({
     version: appVersion,
     mock: currentSource().settings.source === 'mock',
@@ -613,6 +738,90 @@ export async function buildApp(
     },
   );
   app.get('/api/settings/collector', async () => store.getCollectorSettings());
+  app.get('/api/settings/export', async () => {
+    const { revision, settings } = store.getExportSettings();
+    return publicExportSettings(settings, revision, influxExporter.status());
+  });
+  app.put('/api/settings/export', async (request, reply) => {
+    const input = exportSettingsInput.parse(request.body);
+    const current = store.getExportSettings();
+    const normalizedUrl = input.influxdb.url
+      ? normalizeInfluxUrl(input.influxdb.url)
+      : '';
+    const settings = {
+      prometheus: {
+        enabled: input.prometheus.enabled,
+        bearerToken:
+          input.prometheus.bearerToken === null
+            ? ''
+            : input.prometheus.bearerToken ||
+              current.settings.prometheus.bearerToken,
+      },
+      influxdb: {
+        enabled: input.influxdb.enabled,
+        url: normalizedUrl,
+        org: input.influxdb.org,
+        bucket: input.influxdb.bucket,
+        measurement: input.influxdb.measurement || 'phasepanel',
+        token:
+          input.influxdb.token === null
+            ? ''
+            : input.influxdb.token ||
+              (normalizedUrl === current.settings.influxdb.url
+                ? current.settings.influxdb.token
+                : ''),
+      },
+    };
+    if (
+      settings.influxdb.enabled &&
+      (!settings.influxdb.url || !settings.influxdb.bucket)
+    )
+      return reply.code(400).send({
+        message: 'InfluxDB export needs a server URL and bucket.',
+      });
+    if (!store.updateExportSettings(input.revision, settings))
+      return reply.code(409).send({
+        message: 'Export settings changed. Reload before saving.',
+      });
+    const saved = store.getExportSettings();
+    influxExporter.configure(saved.settings.influxdb);
+    return publicExportSettings(
+      saved.settings,
+      saved.revision,
+      influxExporter.status(),
+    );
+  });
+  app.post('/api/export/influx/test', async (request, reply) => {
+    const input = influxTestInput.parse(request.body);
+    const current = store.getExportSettings();
+    const normalizedUrl = normalizeInfluxUrl(input.url);
+    const token =
+      input.token === null
+        ? ''
+        : input.token ||
+          (normalizedUrl === current.settings.influxdb.url
+            ? current.settings.influxdb.token
+            : '');
+    try {
+      await testInfluxConnection(
+        {
+          url: normalizedUrl,
+          org: input.org,
+          bucket: input.bucket,
+          token,
+        },
+        options.exportFetcher,
+      );
+      return { ok: true };
+    } catch (error) {
+      const detail =
+        error instanceof Error &&
+        error.message.startsWith('InfluxDB returned HTTP ')
+          ? `${error.message}. Check the organization, bucket, and token.`
+          : 'Unable to reach InfluxDB. Check the URL and network access.';
+      return reply.code(502).send({ message: detail });
+    }
+  });
   app.get('/api/settings/notifications', async () => {
     const { revision, settings } = store.getNotificationSettings();
     const source = currentSource().settings;
@@ -682,6 +891,15 @@ export async function buildApp(
                   current.settings.discord.webhookUrl,
           }
         : current.settings.discord,
+      teams: input.teams
+        ? {
+            enabled: input.teams.enabled,
+            webhookUrl:
+              input.teams.webhookUrl === null
+                ? ''
+                : input.teams.webhookUrl || current.settings.teams.webhookUrl,
+          }
+        : current.settings.teams,
       eventTypes:
         input.eventTypes === undefined
           ? current.settings.eventTypes
@@ -702,7 +920,8 @@ export async function buildApp(
         input.telegram.enabled ||
         input.pushover.enabled ||
         (input.email?.enabled ?? current.settings.email.enabled) ||
-        (input.discord?.enabled ?? current.settings.discord.enabled)
+        (input.discord?.enabled ?? current.settings.discord.enabled) ||
+        (input.teams?.enabled ?? current.settings.teams.enabled)
           ? current.settings.enabledAtMs || Date.now()
           : 0,
     };
@@ -735,6 +954,10 @@ export async function buildApp(
       return reply
         .code(400)
         .send({ message: 'Discord needs a channel webhook URL.' });
+    if (settings.teams.enabled && !settings.teams.webhookUrl)
+      return reply.code(400).send({
+        message: 'Microsoft Teams needs a workflow or incoming webhook URL.',
+      });
     if (!store.updateNotificationSettings(input.revision, settings))
       return reply.code(409).send({
         message: 'Notification settings changed. Reload before saving.',
@@ -748,7 +971,7 @@ export async function buildApp(
   app.post('/api/notifications/test', async (request, reply) => {
     const { provider } = z
       .object({
-        provider: z.enum(['telegram', 'pushover', 'email', 'discord']),
+        provider: z.enum(['telegram', 'pushover', 'email', 'discord', 'teams']),
       })
       .strict()
       .parse(request.body);

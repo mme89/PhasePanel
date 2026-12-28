@@ -6,7 +6,7 @@ import {
   type DateTimeTile,
   type DashboardGroup,
 } from '../shared/model';
-import { Modal } from './Modal';
+import { Modal, useTilePreview } from './Modal';
 import { TileBackgroundColor } from './TileBackgroundColor';
 
 export function TextTileEditor({
@@ -43,6 +43,7 @@ export function TextTileEditor({
     h: initial?.h ?? 3,
   };
   const parsed = textTileSchema.safeParse(candidate);
+  useTilePreview(parsed.success ? parsed.data : undefined);
   return (
     <Modal onClose={onClose} labelledBy="text-tile-title">
       <section className="modal">
@@ -131,24 +132,11 @@ export function TextTileView({
   widget,
   content,
   editing,
-  onEdit,
-  onDuplicate,
-  canDuplicate = true,
-  onRemove,
 }: {
   widget: TextTile | DateTimeTile;
   content?: ReactNode;
   editing: boolean;
-  onEdit: () => void;
-  onDuplicate?: () => void;
-  canDuplicate?: boolean;
-  onRemove: () => void;
 }) {
-  const displayName =
-    widget.label ||
-    ('text' in widget
-      ? `Text tile: ${widget.text.slice(0, 60)}`
-      : 'Date/time tile');
   return (
     <article
       className={`metric-tile text-tile ${widget.kind === 'text' ? 'note-tile' : 'datetime-tile'} ${widget.w < 3 || widget.h < 3 ? 'compact-tile' : ''}`}
@@ -169,25 +157,6 @@ export function TextTileView({
       >
         {content ?? ('text' in widget ? widget.text : '')}
       </div>
-      {editing && (
-        <div className="tile-controls">
-          <button aria-label={`Edit ${displayName}`} onClick={onEdit}>
-            Configure
-          </button>
-          {onDuplicate && (
-            <button
-              aria-label={`Duplicate ${displayName}`}
-              disabled={!canDuplicate}
-              onClick={onDuplicate}
-            >
-              Duplicate
-            </button>
-          )}
-          <button aria-label={`Remove ${displayName}`} onClick={onRemove}>
-            Remove
-          </button>
-        </div>
-      )}
     </article>
   );
 }

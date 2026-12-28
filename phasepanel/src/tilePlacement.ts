@@ -155,6 +155,50 @@ export function alignTiles<T extends PositionedTile>(
   });
 }
 
+// Even out the gaps along one axis. The outermost tiles stay where they are, so
+// the row or column keeps its length. `minimumGap` may be negative when tile
+// sizes include a gutter that tiles are allowed to share.
+export function distributeTiles<T extends PositionedTile>(
+  tiles: T[],
+  selected: Set<string>,
+  direction: 'horizontal' | 'vertical',
+  minimumGap = 0,
+): { tiles: T[] } | { error: string } {
+  const [start, size] =
+    direction === 'horizontal' ? (['x', 'w'] as const) : (['y', 'h'] as const);
+  const members = tiles
+    .filter((tile) => selected.has(tile.id))
+    .sort((a, b) => a[start] + a[size] / 2 - (b[start] + b[size] / 2));
+  if (members.length < 3)
+    return { error: 'Select at least three tiles to space them evenly.' };
+  const first = members[0];
+  const last = members[members.length - 1];
+  const free =
+    last[start] +
+    last[size] -
+    first[start] -
+    members.reduce((sum, tile) => sum + tile[size], 0);
+  const gap = free / (members.length - 1);
+  if (gap < minimumGap - 1e-6)
+    return {
+      error: `The selected tiles do not fit next to each other ${direction === 'horizontal' ? 'in a row' : 'in a column'}.`,
+    };
+  const positions = new Map<string, number>();
+  let next = first[start];
+  for (const tile of members) {
+    positions.set(tile.id, next);
+    next += tile[size] + gap;
+  }
+  return {
+    tiles: tiles.map((tile) => {
+      const position = positions.get(tile.id);
+      return position === undefined || Math.abs(position - tile[start]) < 1e-9
+        ? tile
+        : { ...tile, [start]: position };
+    }),
+  };
+}
+
 export function placementError(
   tiles: PositionedTile[],
   changed: Set<string>,

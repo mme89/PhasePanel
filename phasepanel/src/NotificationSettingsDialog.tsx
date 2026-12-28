@@ -28,6 +28,7 @@ type Settings = {
     passwordSaved: boolean;
   };
   discord: { enabled: boolean; configured: boolean };
+  teams: { enabled: boolean; configured: boolean };
   eventTypes: DeviceEventType[] | null;
   deviceKeys: string[] | null;
   devices: DeviceOption[];
@@ -44,7 +45,7 @@ type Delivery = {
   lastError: string | null;
   sentAtMs: number | null;
 };
-type Provider = 'email' | 'telegram' | 'pushover' | 'discord';
+type Provider = 'email' | 'telegram' | 'pushover' | 'discord' | 'teams';
 
 export function NotificationSettingsDialog({
   source,
@@ -60,6 +61,7 @@ export function NotificationSettingsDialog({
   const [emailPassword, setEmailPassword] = useState('');
   const [emailRecipients, setEmailRecipients] = useState('');
   const [discordWebhookUrl, setDiscordWebhookUrl] = useState('');
+  const [teamsWebhookUrl, setTeamsWebhookUrl] = useState('');
   const [clearCredentials, setClearCredentials] = useState<
     Record<Provider, boolean>
   >({
@@ -67,6 +69,7 @@ export function NotificationSettingsDialog({
     telegram: false,
     pushover: false,
     discord: false,
+    teams: false,
   });
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -151,6 +154,14 @@ export function NotificationSettingsDialog({
                 ? { webhookUrl: null }
                 : {}),
           },
+          teams: {
+            enabled: settings.teams.enabled,
+            ...(teamsWebhookUrl
+              ? { webhookUrl: teamsWebhookUrl }
+              : clearCredentials.teams
+                ? { webhookUrl: null }
+                : {}),
+          },
         }),
       });
       onClose();
@@ -161,16 +172,16 @@ export function NotificationSettingsDialog({
     }
   }
 
-  async function sendTest(
-    provider: 'telegram' | 'pushover' | 'email' | 'discord',
-  ) {
+  async function sendTest(provider: Provider) {
     setTestStatus('Sending…');
     try {
       await api('/notifications/test', {
         method: 'POST',
         body: JSON.stringify({ provider }),
       });
-      setTestStatus(`Test sent to ${provider}.`);
+      setTestStatus(
+        `Test sent to ${provider === 'teams' ? 'Microsoft Teams' : provider}.`,
+      );
     } catch (failure) {
       setTestStatus(message(failure));
     }
@@ -234,7 +245,8 @@ export function NotificationSettingsDialog({
       setEmailRecipients('');
     } else if (provider === 'telegram') setBotToken('');
     else if (provider === 'pushover') setAppToken('');
-    else setDiscordWebhookUrl('');
+    else if (provider === 'discord') setDiscordWebhookUrl('');
+    else setTeamsWebhookUrl('');
     setSettings((current) => {
       if (!current) return current;
       switch (provider) {
@@ -267,6 +279,11 @@ export function NotificationSettingsDialog({
           return {
             ...current,
             discord: { enabled: false, configured: false },
+          };
+        case 'teams':
+          return {
+            ...current,
+            teams: { enabled: false, configured: false },
           };
       }
     });
@@ -891,6 +908,78 @@ export function NotificationSettingsDialog({
                         !settings.discord.configured
                       }
                       onClick={() => void sendTest('discord')}
+                    >
+                      Send test
+                    </button>
+                  </div>
+                </section>
+                <section
+                  className={`notification-provider${settings.teams.enabled ? ' is-open' : ''}`}
+                  aria-labelledby="notification-teams-title"
+                >
+                  <div className="notification-provider-heading">
+                    <div>
+                      <h3 id="notification-teams-title">Microsoft Teams</h3>
+                    </div>
+                    <div className="notification-provider-actions">
+                      {settings.teams.configured && (
+                        <button
+                          type="button"
+                          aria-label="Remove Microsoft Teams credentials"
+                          onClick={() => removeCredentials('teams')}
+                        >
+                          Remove credentials
+                        </button>
+                      )}
+                      <label className="notification-switch">
+                        <input
+                          type="checkbox"
+                          aria-label="Enable Microsoft Teams"
+                          checked={settings.teams.enabled}
+                          onChange={(event) => {
+                            setSettings({
+                              ...settings,
+                              teams: {
+                                ...settings.teams,
+                                enabled: event.target.checked,
+                              },
+                            });
+                            setHasChanges(true);
+                          }}
+                        />
+                        <span aria-hidden="true" />
+                      </label>
+                    </div>
+                  </div>
+                  <div className="notification-fields">
+                    <label className="notification-fields-wide">
+                      Workflow webhook URL
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        placeholder={
+                          settings.teams.configured
+                            ? 'Saved; leave blank to keep'
+                            : 'https://...environment.api.powerplatform.com/powerautomate/...'
+                        }
+                        value={teamsWebhookUrl}
+                        onChange={(event) => {
+                          setTeamsWebhookUrl(event.target.value);
+                          setHasChanges(true);
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <div className="notification-provider-footer">
+                    <span>{settings.teams.enabled ? 'Enabled' : 'Off'}</span>
+                    <button
+                      type="button"
+                      disabled={
+                        hasChanges ||
+                        !settings.teams.enabled ||
+                        !settings.teams.configured
+                      }
+                      onClick={() => void sendTest('teams')}
                     >
                       Send test
                     </button>

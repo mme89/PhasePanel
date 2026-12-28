@@ -6,7 +6,19 @@ import {
   type ReactNode,
   type CSSProperties,
 } from 'react';
+import { createPortal } from 'react-dom';
 import type { DashboardResolution } from '../shared/model';
+
+// Space below the editing canvas for the floating selection bar.
+const SELECTION_BAR_SPACE = 76;
+
+/** Fill the window below the editor header, but stay usable in short windows. */
+function editorSpace(viewport: HTMLElement | null) {
+  const top = viewport
+    ? viewport.getBoundingClientRect().top + window.scrollY
+    : 0;
+  return Math.max(320, window.innerHeight - top - SELECTION_BAR_SPACE);
+}
 
 export function DashboardCanvas({
   resolution,
@@ -14,6 +26,7 @@ export function DashboardCanvas({
   fitHeight,
   editing = false,
   fullscreen = false,
+  zoomSlot,
   children,
 }: {
   resolution?: DashboardResolution;
@@ -21,6 +34,7 @@ export function DashboardCanvas({
   fitHeight: boolean;
   editing?: boolean;
   fullscreen?: boolean;
+  zoomSlot?: HTMLElement | null;
   children: (scale: number) => ReactNode;
 }) {
   const [zoom, setZoom] = useState<number | 'width' | 'fit'>('fit');
@@ -70,9 +84,7 @@ export function DashboardCanvas({
           fullscreen
             ? window.innerHeight
             : editing
-              ? // Give the canvas its own workspace. Settings above it scroll
-                // off the page instead of consuming the canvas's height budget.
-                window.innerHeight - 100
+              ? editorSpace(viewport.current)
               : window.innerHeight -
                 (viewport.current ?? frame.current!).getBoundingClientRect()
                   .top -
@@ -105,6 +117,11 @@ export function DashboardCanvas({
       document.removeEventListener('fullscreenchange', update);
     };
   }, [resolution?.width, resolution?.height, fitHeight, editing, fullscreen]);
+  // Notices above the canvas can come and go without resizing anything observed.
+  useLayoutEffect(() => {
+    if (editing && viewport.current)
+      setAvailableHeight(editorSpace(viewport.current));
+  });
   if (!resolution) return <>{children(1)}</>;
   const automaticScale = Math.max(
     0.001,
@@ -114,7 +131,7 @@ export function DashboardCanvas({
       fitHeight ? availableHeight / resolution.height : 1,
     ),
   );
-  const editorHeight = Math.max(240, availableHeight);
+  const editorHeight = availableHeight;
   const scrollHeight = editing
     ? Math.max(resolution.height, contentHeight)
     : resolution.height;
@@ -147,51 +164,59 @@ export function DashboardCanvas({
   }
   return (
     <>
-      {editing && (
-        <div
-          className="canvas-zoom-controls"
-          role="group"
-          aria-label="Canvas zoom"
-        >
-          <span className="canvas-zoom-title">Canvas zoom</span>
-          <button
-            type="button"
-            aria-label="Zoom out"
-            disabled={scale <= 0.1}
-            onClick={() => stepZoom(-1)}
+      {editing &&
+        zoomSlot &&
+        createPortal(
+          <div
+            className="canvas-zoom-controls"
+            role="group"
+            aria-label="Canvas zoom"
           >
-            −
-          </button>
-          <select
-            aria-label="Zoom level"
-            value={zoom}
-            onChange={(e) =>
-              setZoom(
-                e.target.value === 'width' || e.target.value === 'fit'
-                  ? e.target.value
-                  : Number(e.target.value),
-              )
-            }
-          >
-            <option value="width">Fit width</option>
-            <option value="fit">Fit canvas</option>
-            {percentages.map((value) => (
-              <option key={value} value={value / 100}>
-                {value}%
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            aria-label="Zoom in"
-            disabled={scale >= 2}
-            onClick={() => stepZoom(1)}
-          >
-            +
-          </button>
-        </div>
-      )}
-      {!fitHeight && (
+            <button
+              type="button"
+              aria-label="Zoom out"
+              disabled={scale <= 0.1}
+              onClick={() => stepZoom(-1)}
+            >
+              −
+            </button>
+            <select
+              aria-label="Zoom level"
+              value={zoom}
+              onChange={(e) =>
+                setZoom(
+                  e.target.value === 'width' || e.target.value === 'fit'
+                    ? e.target.value
+                    : Number(e.target.value),
+                )
+              }
+            >
+              <option value="width">Fit width</option>
+              <option value="fit">Fit canvas</option>
+              {percentages.map((value) => (
+                <option key={value} value={value / 100}>
+                  {value}%
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              aria-label="Zoom in"
+              disabled={scale >= 2}
+              onClick={() => stepZoom(1)}
+            >
+              +
+            </button>
+            <span
+              className="canvas-zoom-hint"
+              title="Layout stays fixed across screen sizes."
+            >
+              {resolution.width} × {resolution.height} · {percentage}%
+            </span>
+          </div>,
+          zoomSlot,
+        )}
+      {!fitHeight && !editing && (
         <p className="canvas-caption">
           {resolution.width} × {resolution.height} canvas ·{' '}
           {Math.round(scale * 100)}% preview. Layout stays fixed across screen
